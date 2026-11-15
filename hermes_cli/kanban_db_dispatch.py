@@ -2305,9 +2305,9 @@ def _tick_spawn_budget(
             result.memory_pressure = "elevated"
             _kb._log.warning(
                 "kanban dispatch: burst throttle limiting to %d workers this tick (spawn_budget=%d, spawn_per_tick=%d)",
-                spawn_per_tick, spawn_budget, spawn_per_tick
+                spawn_per_tick_cfg, spawn_budget, spawn_per_tick_cfg
             )
-            spawn_budget = spawn_per_tick
+            spawn_budget = spawn_per_tick_cfg
     
     return True, spawn_budget
 
