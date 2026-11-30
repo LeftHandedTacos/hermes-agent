@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from persistence.sqlite._state.common import is_automatic_end_reason
+from hermes_state_common import is_automatic_end_reason
 from tui_gateway import server
 from tui_gateway import ws as ws_mod
 
