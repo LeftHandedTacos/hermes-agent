@@ -450,6 +450,31 @@ def hello():
     return {'pid': me.pid, 'birth': worker_birth(me), 'ancestors': [p.pid for p in me.parents()[:3]]}
 
 
+_CONNECTION_ERROR_CLASS_NAMES = frozenset({
+    'ConnectionClosed', 'ConnectionClosedOK', 'ConnectionClosedError', 'WebSocketDisconnect',
+})
+_CONNECTION_ERROR_TOKENS = (
+    'owner_unavailable', 'worker_receipt_timeout', 'connectionclosed', 'websocketdisconnect',
+)
+
+
+def _classify_worker_error_reason(exc: BaseException) -> str:
+    """Distinguish gateway/owner WS-connection drops from genuine worker crashes (ADR-0048)."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        cls_name = type(cur).__name__
+        text = str(cur).lower()
+        if (isinstance(cur, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError))
+                or cls_name in _CONNECTION_ERROR_CLASS_NAMES
+                or (isinstance(cur, TimeoutError) and 'worker_receipt_timeout' in text)
+                or (cls_name == 'WorkerPersistenceError' and any(tok in text for tok in _CONNECTION_ERROR_TOKENS))):
+            return 'owner_connection_lost'
+        cur = cur.__cause__ or cur.__context__
+    return 'managed_worker_failed'
+
+
 def main():
     channel = WorkerChannel(os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0))  # windows-footgun: ok — binary frames
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -463,10 +488,10 @@ def main():
         channel.send('hello', **hello())
         frame = validate_bootstrap(read_frame(sys.stdin.buffer))
         execute(frame, channel)
-    except Exception:
+    except Exception as exc:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
-        channel.send('error', reason='managed_worker_failed')
+        channel.send('error', reason=_classify_worker_error_reason(exc))
         return 1
     finally:
         channel.stream.close()

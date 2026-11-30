@@ -37,25 +37,22 @@ def _setup_owner_ws(monkeypatch, tmp_path, handler_fn):
 
 
 def _open_backend(tmp_path):
-    from persistence.sqlite import SQLiteBackend
-    from persistence_assembly import profile_scope
+    from hermes_state import SessionDB
 
-    scope_obj = profile_scope(home=tmp_path)
-    backend = SQLiteBackend({scope_obj.hermes_home_key: tmp_path / 'state.db'})
-    store = backend.open(scope_obj)
-    return backend, store.holder()
+    db = SessionDB(tmp_path / 'state.db')
+    return db, db
 
 
 def test_default_worker_rpc_receipt_timeout_exceeds_transcript_write_patience(tmp_path):
     from agent.runtime_session_store import WorkerRPC
-    from persistence.sqlite._holder import StoreHolder
+    from hermes_state import SessionDB
 
     rpc = WorkerRPC(tmp_path)
-    assert rpc._timeout_for('worker.persist', 'transcript.append') > StoreHolder._TRANSCRIPT_WRITE_PATIENCE_S
+    assert rpc._timeout_for('worker.persist', 'transcript.append') > SessionDB._TRANSCRIPT_WRITE_PATIENCE_S
     assert rpc._timeout_for('worker.persist', 'compression.publish') >= rpc._timeout_for(
         'worker.persist', 'transcript.append'
     )
-    assert rpc._timeout_for('worker.persist', 'compression.archive') > StoreHolder._TRANSCRIPT_WRITE_PATIENCE_S
+    assert rpc._timeout_for('worker.persist', 'compression.archive') > SessionDB._TRANSCRIPT_WRITE_PATIENCE_S
 
 
 def test_worker_rpc_receipt_timeout_logs_duration_operation_and_context(monkeypatch, tmp_path, caplog):
@@ -122,16 +119,13 @@ def test_worker_rpc_receipt_timeout_logs_duration_operation_and_context(monkeypa
 def test_compression_split_timeout_retries_and_indexes_new_session(monkeypatch, tmp_path, caplog):
     from agent.runtime_session_store import RuntimeSessionStore, WorkerRPC
     from hermes_cli.process_identity import worker_birth
-    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-    from persistence.sqlite.conversation._store.messages import append_messages_batch
-    from persistence.sqlite.conversation._store.search import search_messages
-    from persistence.sqlite.conversation._store.sessions import create_session, get_session
-    from persistence.sqlite.workers._executions import register_worker_execution
-    from persistence.sqlite.workers._receipt import mutate_worker_execution
+    from hermes_state_runtime import begin_runtime_epoch
+    from hermes_state_runtime import register_worker_execution
+    from hermes_state_runtime import mutate_worker_execution
 
     backend, holder = _open_backend(tmp_path)
-    create_session(holder, 'parent-sess', 'cli', model='test/model', system_prompt='sys')
-    append_messages_batch(holder, 'parent-sess', [
+    holder.create_session('parent-sess', 'cli', model='test/model', system_prompt='sys')
+    holder.append_messages_batch('parent-sess', [
         {'role': 'user', 'content': 'old user message'},
         {'role': 'assistant', 'content': 'old assistant reply'},
     ])
@@ -205,9 +199,9 @@ def test_compression_split_timeout_retries_and_indexes_new_session(monkeypatch, 
         assert store.scope['session_id'] == 'child-indexed-1'
         assert store.get_compression_split_fallbacks(include_resolved=True) == []
 
-        child = get_session(holder, 'child-indexed-1')
+        child = holder.get_session('child-indexed-1')
         assert child is not None and child['parent_session_id'] == 'parent-sess'
-        hits = search_messages(holder, 'UNIQUE_INDEXED_SUMMARY_TOKEN')
+        hits = holder.search_messages('UNIQUE_INDEXED_SUMMARY_TOKEN')
         assert any(row['session_id'] == 'child-indexed-1' for row in hits)
         assert any('worker_receipt_retry_succeeded' in r.getMessage() for r in caplog.records)
     finally:
@@ -228,13 +222,12 @@ def test_compression_split_exhausted_timeouts_records_durable_queryable_fallback
         query_compression_split_fallbacks,
     )
     from hermes_cli.process_identity import worker_birth
-    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-    from persistence.sqlite.conversation._store.sessions import create_session, get_session
-    from persistence.sqlite.workers._executions import register_worker_execution
-    from persistence.sqlite.workers._receipt import mutate_worker_execution
+    from hermes_state_runtime import begin_runtime_epoch
+    from hermes_state_runtime import register_worker_execution
+    from hermes_state_runtime import mutate_worker_execution
 
     backend, holder = _open_backend(tmp_path)
-    create_session(holder, 'parent-sess', 'cli', model='test/model', system_prompt='sys')
+    holder.create_session('parent-sess', 'cli', model='test/model', system_prompt='sys')
     epoch = begin_runtime_epoch(holder, instance_id='test-inst')
     scope = {
         'profile_id': str(tmp_path),
@@ -328,7 +321,7 @@ def test_compression_split_exhausted_timeouts_records_durable_queryable_fallback
         assert recovered_store.failure is None
         assert recovered_store.journal['pending'] == []
         assert recovered_store.scope['session_id'] == 'child-fallback-1'
-        assert get_session(holder, 'child-fallback-1') is not None
+        assert holder.get_session('child-fallback-1') is not None
         assert query_compression_split_fallbacks(outbox_root) == []
         resolved = query_compression_split_fallbacks(outbox_root, include_resolved=True)
         assert len(resolved) == 1 and resolved[0]['status'] == 'indexed'
@@ -353,11 +346,9 @@ def test_agent_compress_context_split_timeout_indexes_on_retry_and_records_fallb
         query_compression_split_fallbacks,
     )
     from hermes_cli.process_identity import worker_birth
-    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
-    from persistence.sqlite.conversation._store.search import search_messages
-    from persistence.sqlite.conversation._store.sessions import create_session, get_session
-    from persistence.sqlite.workers._executions import register_worker_execution
-    from persistence.sqlite.workers._receipt import mutate_worker_execution
+    from hermes_state_runtime import begin_runtime_epoch
+    from hermes_state_runtime import register_worker_execution
+    from hermes_state_runtime import mutate_worker_execution
     from run_agent import AIAgent
 
     def _build_messages():
@@ -369,15 +360,15 @@ def test_agent_compress_context_split_timeout_indexes_on_retry_and_records_fallb
         return msgs
 
     backend, holder = _open_backend(tmp_path)
-    create_session(holder, 'agent-parent-1', 'cli', model='test/model', system_prompt='sys')
-    create_session(holder, 'agent-parent-2', 'cli', model='test/model', system_prompt='sys')
+    holder.create_session('agent-parent-1', 'cli', model='test/model', system_prompt='sys')
+    holder.create_session('agent-parent-2', 'cli', model='test/model', system_prompt='sys')
     epoch = begin_runtime_epoch(holder, instance_id='test-inst')
 
     mode = {'stall_all': False, 'publish_seen': 0}
     release_stall = threading.Event()
 
     def handler(ws):
-        from persistence.core.errors import AuthorityRefusal
+        from hermes_state_runtime import RuntimeStoreError
         for raw in ws:
             req = json.loads(raw)
             params = req['params']
@@ -398,7 +389,7 @@ def test_agent_compress_context_split_timeout_indexes_on_retry_and_records_fallb
                     operation=op,
                     payload=params['payload'],
                 )
-            except AuthorityRefusal as exc:
+            except RuntimeStoreError as exc:
                 ws.send(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'error': {'code': 4001, 'message': str(exc)}}))
                 continue
             ws.send(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': result}))
@@ -445,10 +436,10 @@ def test_agent_compress_context_split_timeout_indexes_on_retry_and_records_fallb
         assert len(compressed1) < len(messages1)
         assert new_sid and new_sid != 'agent-parent-1'
         assert store1.scope['session_id'] == new_sid
-        child_row = get_session(holder, new_sid)
+        child_row = holder.get_session(new_sid)
         assert child_row is not None and child_row['parent_session_id'] == 'agent-parent-1'
         assert any(
-            r['session_id'] == new_sid for r in search_messages(holder, 'INDEXED_ROTATION_SUMMARY')
+            r['session_id'] == new_sid for r in holder.search_messages('INDEXED_ROTATION_SUMMARY')
         )
 
         # Part 2: exhausted worker_receipt_timeout degrades loudly and records durable queryable fallback.
