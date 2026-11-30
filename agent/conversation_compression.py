@@ -3700,15 +3700,14 @@ def _commit_compaction(
                 made_progress = False
                 _restore_prune_rearm_tokens(agent.context_compressor, attempt.snapshot)
             split_status = "aborted" if old_session_id is None and not in_place else "failed_not_indexed"
+            from agent.runtime_session_store import compression_split_failure_context
+            _split_ctx = compression_split_failure_context(agent._session_db, commit_started_at)
             # If rotation rolled back to the parent, agent.session_id is the indexed parent
             # and old_session_id was cleared: recovery, not an un-indexed orphan.
             if old_session_id is None and not in_place:
-                logger.warning(
-                    "Compression rotation aborted and rolled back to the parent session (%s): %s",
-                    agent.session_id or "?", e,
-                )
+                logger.warning("Compression rotation aborted and rolled back to parent (%s) (%s): %s", agent.session_id or "?", _split_ctx, e)
             else:
-                logger.warning("Session DB compression split failed — new session will NOT be indexed: %s", e)
+                logger.warning("Session DB compression split failed — new session will NOT be indexed (session=%s in_place=%s %s): %s", agent.session_id or "?", in_place, _split_ctx, e)
             # Arm the failure cooldown so the next turn can't rerun the doomed compression;
             # try/except so a stub compressor can't mask the original error in this handler.
             with _swallow('could not record split-failure cooldown', exc_info=True):

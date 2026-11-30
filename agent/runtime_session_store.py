@@ -16,11 +16,68 @@ from pathlib import Path
 import queue
 import sys
 import threading
+import time
+from typing import Any
 from hermes_dir_acl import make_user_dir
 
 logger = logging.getLogger(__name__)
 
 _worker_process = False
+
+DEFAULT_RECEIPT_TIMEOUT_S = 120.0
+COMPRESSION_RECEIPT_TIMEOUT_S = 180.0
+DEFAULT_RECEIPT_MAX_RETRIES = 2
+DEFAULT_RECEIPT_RETRY_BACKOFF_S = 1.0
+_COMPRESSION_SPLIT_OPERATIONS = frozenset({'compression.publish', 'compression.archive'})
+
+
+def _is_receipt_timeout(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) and 'worker_receipt_timeout' in str(exc)
+
+
+def _read_fallback_records(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    data = json.loads(path.read_text(encoding='utf-8-sig'))
+    records = data.get('records') if isinstance(data, dict) else None
+    return [dict(r) for r in records if isinstance(r, dict)] if isinstance(records, list) else []
+
+
+def query_compression_split_fallbacks(outbox_root: str | Path, *, include_resolved: bool = False) -> list[dict]:
+    """Query durable compression-split fallback records under an outbox dir or worker-outboxes root."""
+    root = Path(outbox_root)
+    if not root.exists():
+        return []
+    candidates = [root / 'compression_split_fallbacks.json']
+    if root.is_dir():
+        for child in root.iterdir():
+            if child.is_dir() and not child.is_symlink():
+                candidates.append(child / 'compression_split_fallbacks.json')
+    records: list[dict] = []
+    seen: set[Path] = set()
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved in seen or path.is_symlink() or not path.exists():
+            continue
+        seen.add(resolved)
+        for rec in _read_fallback_records(path):
+            if include_resolved or rec.get('status') != 'indexed':
+                records.append(rec)
+    records.sort(key=lambda r: float(r.get('recorded_at') or 0.0), reverse=True)
+    return records
+
+
+def compression_split_failure_context(session_db: Any, started_at: float) -> str:
+    """Format diagnostic wait duration and pending fallback count for split-failure logs."""
+    elapsed = max(0.0, time.monotonic() - started_at)
+    pending = 0
+    getter = getattr(session_db, 'get_compression_split_fallbacks', None)
+    if callable(getter):
+        with contextlib.suppress(Exception):
+            got = getter()
+            if isinstance(got, list):
+                pending = len(got)
+    return f'waited={elapsed:.2f}s pending_fallbacks={pending}'
 
 
 def is_worker_process():
@@ -106,10 +163,15 @@ class _OwnerLink:
         self.ws.send(message)
 
     def receive(self, timeout):
+        started = time.monotonic()
         try:
             reply = self.replies.get(timeout=timeout)
         except queue.Empty:
-            raise TimeoutError('worker_receipt_timeout') from None
+            waited = time.monotonic() - started
+            raise TimeoutError(
+                f'worker_receipt_timeout: waited={waited:.3f}s timeout={float(timeout):.3f}s '
+                f'request_id={self.awaiting} reader_alive={self.reader.is_alive()}'
+            ) from None
         if isinstance(reply, BaseException):
             raise reply
         return reply
@@ -122,12 +184,21 @@ class WorkerRPC:
     One connection serves every call (serialized by ``lock``, correlated by id); it is
     discovered, identified and ticketed on connect exactly as each call once was.
     """
-    def __init__(self, home):
+    def __init__(self, home, *, receipt_timeout=None):
         self.home = Path(home).resolve()
         self.lock = threading.Lock()
         self.endpoint = None
         self.link = None
         self.request_id = 0
+        self._explicit_receipt_timeout = receipt_timeout is not None
+        self.receipt_timeout = float(receipt_timeout) if receipt_timeout is not None else DEFAULT_RECEIPT_TIMEOUT_S
+
+    def _timeout_for(self, method, operation=None):
+        if self._explicit_receipt_timeout:
+            return self.receipt_timeout
+        if method == 'worker.persist' and operation in _COMPRESSION_SPLIT_OPERATIONS:
+            return max(self.receipt_timeout, COMPRESSION_RECEIPT_TIMEOUT_S)
+        return self.receipt_timeout
 
     def _connection(self):
         if self.link is not None:
@@ -179,10 +250,16 @@ class WorkerRPC:
                            method, threading.current_thread().name, _caller_summary())
             raise WorkerPersistenceError('synchronous_rpc_on_event_loop')
         from websockets.exceptions import ConnectionClosed
+        operation = params.get('operation') if method == 'worker.persist' else None
+        op_label = operation or method
+        timeout = self._timeout_for(method, operation)
         with self.lock:
             self.request_id += 1
             request_id = self.request_id
             message = json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
+            link = None
+            awaiting_receipt = False
+            call_started = None
             try:
                 link = self._connection()
                 try:
@@ -194,7 +271,38 @@ class WorkerRPC:
                     self._drop()
                     link = self._connection()
                     link.send(request_id, message)
-                response = link.receive(20)
+                call_started = time.monotonic()
+                awaiting_receipt = True
+                response = link.receive(timeout)
+            except TimeoutError as exc:
+                if awaiting_receipt or _is_receipt_timeout(exc):
+                    waited = (time.monotonic() - call_started) if call_started is not None else 0.0
+                    reader = getattr(link, 'reader', None)
+                    reader_alive = reader.is_alive() if reader is not None else None
+                    endpoint_origin = getattr(self.endpoint, 'api_origin', None)
+                    logger.warning(
+                        'worker_receipt_timeout: operation=%s method=%s waited=%.3fs timeout=%.3fs '
+                        'request_id=%s session_id=%s execution_id=%s sequence=%s reader_alive=%s endpoint=%s',
+                        op_label,
+                        method,
+                        waited,
+                        timeout,
+                        request_id,
+                        params.get('session_id'),
+                        params.get('execution_id'),
+                        params.get('sequence'),
+                        reader_alive,
+                        endpoint_origin,
+                    )
+                    self._drop()
+                    raise TimeoutError(
+                        f'worker_receipt_timeout: operation={op_label} method={method} '
+                        f'waited={waited:.3f}s timeout={timeout:.3f}s request_id={request_id} '
+                        f'session_id={params.get("session_id")} execution_id={params.get("execution_id")} '
+                        f'sequence={params.get("sequence")} reader_alive={reader_alive}'
+                    ) from exc
+                self._drop()
+                raise
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()
@@ -223,15 +331,20 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     # The process's async-delegation ledger belongs to the adopted execution, never a reserved child.
     binds_delegation_ledger = True
 
-    def __init__(self, rpc, scope, outbox_dir, adopted=None, *, max_bytes=4 * 1024 * 1024):
+    def __init__(self, rpc, scope, outbox_dir, adopted=None, *, max_bytes=4 * 1024 * 1024,
+                 max_receipt_retries=DEFAULT_RECEIPT_MAX_RETRIES,
+                 receipt_retry_backoff_s=DEFAULT_RECEIPT_RETRY_BACKOFF_S):
         self.rpc = rpc
         self.scope = dict(scope)
         self.max_bytes = max_bytes
+        self.max_receipt_retries = max(0, int(max_receipt_retries))
+        self.receipt_retry_backoff_s = max(0.0, float(receipt_retry_backoff_s))
         self.lock = threading.RLock()
         self.failure = None
         self.path = Path(outbox_dir) / 'pending.json'
+        self.fallback_path = self.path.parent / 'compression_split_fallbacks.json'
         make_user_dir(self.path.parent, mode=0o700, parents=True, exist_ok=True)
-        if self.path.parent.is_symlink() or self.path.is_symlink():
+        if self.path.parent.is_symlink() or self.path.is_symlink() or self.fallback_path.is_symlink():
             raise WorkerPersistenceError('unsafe_outbox')
         os.chmod(self.path.parent, 0o700)
         from gateway.status import _try_acquire_file_lock
@@ -244,6 +357,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self._outbox_owner.close()
             raise WorkerPersistenceError('outbox_in_use')
         try:
+            self.journal: dict[str, Any]
             if self.path.exists():
                 if self.path.stat().st_size > max_bytes:
                     raise WorkerPersistenceError('outbox_full')
@@ -330,18 +444,139 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self.journal = candidate
             return self.retry_pending()[0]
 
+    def _save_fallbacks(self, records):
+        if self._outbox_owner.closed:
+            raise WorkerPersistenceError('outbox_closed')
+        if self.fallback_path.is_symlink():
+            raise WorkerPersistenceError('unsafe_outbox')
+        encoded = json.dumps({'records': records}, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode()
+        from utils import atomic_write_bytes
+        atomic_write_bytes(self.fallback_path, encoded, tmp_prefix='.fallback-', mode=0o600, fsync_dir=True)
+
+    def record_compression_split_fallback(self, entry, *, error, waited_seconds=0.0, attempts=1):
+        """Record a durable, queryable fallback when a compression split fails to index."""
+        with self.lock:
+            payload = entry.get('payload') if isinstance(entry.get('payload'), dict) else {}
+            execution_id = self.scope.get('execution_id')
+            sequence = entry.get('sequence')
+            record = {
+                'execution_id': execution_id,
+                'session_id': self.scope.get('session_id'),
+                'child_session_id': payload.get('child_session_id'),
+                'operation': entry.get('operation'),
+                'sequence': sequence,
+                'status': 'pending_replay',
+                'error': str(error),
+                'waited_seconds': round(float(waited_seconds), 3),
+                'attempts': int(attempts),
+                'recorded_at': time.time(),
+                'resolved_at': None,
+                'message_count': len(payload.get('messages') or ()),
+            }
+            records = _read_fallback_records(self.fallback_path)
+            updated = False
+            for idx, existing in enumerate(records):
+                if existing.get('execution_id') == execution_id and existing.get('sequence') == sequence:
+                    records[idx] = record
+                    updated = True
+                    break
+            if not updated:
+                records.append(record)
+            self._save_fallbacks(records)
+            return record
+
+    def _resolve_compression_split_fallback(self, entry, result):
+        if entry.get('operation') not in _COMPRESSION_SPLIT_OPERATIONS or not self.fallback_path.exists():
+            return
+        records = _read_fallback_records(self.fallback_path)
+        execution_id = self.scope.get('execution_id')
+        sequence = entry.get('sequence')
+        assignment = result.get('worker_assignment') if isinstance(result, dict) else None
+        changed = False
+        for rec in records:
+            if rec.get('execution_id') == execution_id and rec.get('sequence') == sequence and rec.get('status') != 'indexed':
+                rec['status'] = 'indexed'
+                rec['resolved_at'] = time.time()
+                if isinstance(assignment, dict) and assignment.get('session_id'):
+                    rec['child_session_id'] = assignment['session_id']
+                changed = True
+        if changed:
+            self._save_fallbacks(records)
+
+    def get_compression_split_fallbacks(self, *, include_resolved=False):
+        with self.lock:
+            if self.fallback_path.is_symlink():
+                raise WorkerPersistenceError('unsafe_outbox')
+            records = _read_fallback_records(self.fallback_path)
+            if include_resolved:
+                return records
+            return [r for r in records if r.get('status') != 'indexed']
+
+    def _send_entry_with_retry(self, entry):
+        operation = entry.get('operation', '')
+        sequence = entry.get('sequence')
+        started = time.monotonic()
+        max_attempts = 1 + (self.max_receipt_retries if isinstance(operation, str) else 0)
+        for attempt in range(1, max_attempts + 1):
+            attempt_started = time.monotonic()
+            try:
+                result = self.rpc('worker.persist', **self.scope, **entry)
+                if attempt > 1:
+                    logger.info(
+                        'worker_receipt_retry_succeeded: operation=%s sequence=%s session_id=%s '
+                        'execution_id=%s attempts=%d total_waited=%.3fs',
+                        operation, sequence, self.scope.get('session_id'),
+                        self.scope.get('execution_id'), attempt, time.monotonic() - started,
+                    )
+                return result
+            except Exception as exc:
+                total_waited = time.monotonic() - started
+                attempt_waited = time.monotonic() - attempt_started
+                if not _is_receipt_timeout(exc):
+                    if operation in _COMPRESSION_SPLIT_OPERATIONS:
+                        self.record_compression_split_fallback(
+                            entry, error=str(exc), waited_seconds=total_waited, attempts=attempt,
+                        )
+                    raise
+                if attempt < max_attempts:
+                    backoff = self.receipt_retry_backoff_s * attempt
+                    logger.warning(
+                        'worker_receipt_timeout on attempt %d/%d for operation=%s sequence=%s '
+                        'session_id=%s execution_id=%s attempt_waited=%.3fs total_waited=%.3fs; '
+                        'retrying idempotent receipt after %.2fs: %s',
+                        attempt, max_attempts, operation, sequence,
+                        self.scope.get('session_id'), self.scope.get('execution_id'),
+                        attempt_waited, total_waited, backoff, exc,
+                    )
+                    if backoff > 0:
+                        time.sleep(backoff)  # health: allow HX013 -- bounded idempotent receipt retry backoff
+                    continue
+                logger.error(
+                    'worker_receipt_timeout exhausted %d attempts for operation=%s sequence=%s '
+                    'session_id=%s execution_id=%s total_waited=%.3fs: %s',
+                    max_attempts, operation, sequence,
+                    self.scope.get('session_id'), self.scope.get('execution_id'),
+                    total_waited, exc,
+                )
+                if operation in _COMPRESSION_SPLIT_OPERATIONS:
+                    self.record_compression_split_fallback(
+                        entry, error=str(exc), waited_seconds=total_waited, attempts=attempt,
+                    )
+                raise
+
     def retry_pending(self):
         with self.lock:
             results = []
             try:
                 while self.journal['pending']:
                     entry = self.journal['pending'][0]
-                    result = self.rpc('worker.persist', **self.scope, **entry)
+                    result = self._send_entry_with_retry(entry)
                     candidate = dict(self.journal, pending=self.journal['pending'][1:])
                     candidate = self._compression_receipt_journal(candidate, result)
                     self._save(candidate)
                     self.scope = candidate['scope']
                     self.journal = candidate
+                    self._resolve_compression_split_fallback(entry, result)
                     results.append(result)
             except Exception as exc:
                 self.failure = str(exc)
