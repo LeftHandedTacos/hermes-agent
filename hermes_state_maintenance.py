@@ -530,6 +530,11 @@ class SessionMaintenanceMixin:
             # _MAX_LEASE_S=900 per call, so a multi-minute step renews per step rather than
             # once at entry. No-op when the watchdog is not armed; never raises.
             report_startup_progress(900.0, phase="state_db_auto_prune")
+            from hermes_state_mutation_retirement import RETRY_HORIZON_S
+            from hermes_state_runtime_workers import prune_unreachable_terminal_receipts
+            receipts_pruned = self._execute_write(
+                lambda conn: prune_unreachable_terminal_receipts(conn, older_than_seconds=RETRY_HORIZON_S)
+            ) or 0
             result["pruned"] = pruned = self.prune_sessions(
                 older_than_days=retention_days, sessions_dir=sessions_dir, exclude_active_write_guards=True)
             report_startup_progress(900.0, phase="state_db_auto_sweep")
@@ -543,7 +548,7 @@ class SessionMaintenanceMixin:
             # freelist ratio passed — it holds an exclusive lock for a full rewrite.
             since_vacuum = _seconds_since(now, self.get_meta("last_vacuum"))
             vacuum_due = since_vacuum is None or since_vacuum >= min_vacuum_interval_days * 86400
-            if vacuum and pruned > 0 and vacuum_due:
+            if vacuum and (pruned > 0 or receipts_pruned > 0) and vacuum_due:
                 result["freelist_ratio"] = ratio = self._freelist_ratio()
                 # Same admission `hermes sessions optimize` runs: VACUUM plus the TRUNCATE checkpoint
                 # retire the WAL generation a sibling writer (gateway, Desktop, dashboard, cron) still

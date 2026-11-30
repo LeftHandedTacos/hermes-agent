@@ -431,3 +431,5 @@ def prune_retired_tombstones(conn, older_than=RETRY_HORIZON_S):
     conn.execute(f'DELETE FROM state_meta WHERE key GLOB ? AND {_EXPIRED}', (WORKER_PREFIX + '*', cutoff))
     for prefix in (RETIRED_PREFIX, ROUTE_FENCE_PREFIX):
         _reclaim_expired(conn, prefix, cutoff)
+    from hermes_state_runtime_workers import prune_unreachable_terminal_receipts
+    prune_unreachable_terminal_receipts(conn, older_than_seconds=older_than)

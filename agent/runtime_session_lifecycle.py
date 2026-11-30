@@ -90,4 +90,4 @@ class RuntimeSessionLifecycleMixin:
             self._session(sid)
         if not ids:
             return {}
-        return {self.scope['session_id']: self._apply('session.lifecycle', {})['value']}
+        return {self.scope['session_id']: self._query('session.lifecycle', {})['value']}
