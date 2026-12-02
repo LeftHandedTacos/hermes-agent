@@ -28,44 +28,44 @@ class RuntimeSessionCompressionMixin:
     def get_session(self, session_id):
         if session_id != self.scope['session_id']:
             from agent.runtime_session_store import WorkerPersistenceError
-            ids = self._apply('compression.lineage', {'target': self.scope['session_id']})['readable_ids']
+            ids = self._query('compression.lineage', {'target': self.scope['session_id']})['readable_ids']
             if session_id not in ids:
                 raise WorkerPersistenceError('permission_denied')
-        return self._apply('compression.context', {'target': session_id})['session']
+        return self._query('compression.context', {'target': session_id})['session']
 
     def get_compression_lineage(self, session_id):
-        return self._apply('compression.lineage', {'target': session_id})['lineage']
+        return self._query('compression.lineage', {'target': session_id})['lineage']
 
     def get_conversation_root(self, session_id):
-        return self._apply('compression.lineage', {'target': session_id})['root']
+        return self._query('compression.lineage', {'target': session_id})['root']
 
     def get_tool_rotation_root(self, session_id):
-        return self._apply('compression.lineage', {'target': session_id})['tool_root']
+        return self._query('compression.lineage', {'target': session_id})['tool_root']
 
     def get_compression_tip(self, session_id):
-        return self._apply('compression.lineage', {'target': session_id})['tip']
+        return self._query('compression.lineage', {'target': session_id})['tip']
 
     def resolve_resume_session_id(self, session_id):
-        return self._apply('compression.lineage', {'target': session_id})['resume']
+        return self._query('compression.lineage', {'target': session_id})['resume']
 
     def declared_scope_identity(self, session_id):
-        return tuple(self._apply('compression.lineage', {'target': session_id})['identity'])
+        return tuple(self._query('compression.lineage', {'target': session_id})['identity'])
 
     def is_explicit_fork_child(self, session_id):
         return self.declared_scope_identity(session_id)[0]
 
     def latest_conversation_boundary(self, session_key, source):
-        return self._apply('compression.boundary', {'session_key': session_key, 'source': source})['value']
+        return self._query('compression.boundary', {'session_key': session_key, 'source': source})['value']
 
     def get_messages_as_conversation(self, session_id, include_ancestors=False, include_inactive=False,
                                      repair_alternation=False, include_row_ids=False, include_compacted=False):
-        return self._apply('compression.history', dict(target=session_id, include_ancestors=include_ancestors,
+        return self._query('compression.history', dict(target=session_id, include_ancestors=include_ancestors,
             include_inactive=include_inactive, repair_alternation=repair_alternation,
             include_row_ids=include_row_ids, include_compacted=include_compacted))['messages']
 
     def get_active_message_watermark(self, session_id):
         self._session(session_id)
-        return self._apply('compression.watermark', {})['value']
+        return self._query('compression.watermark', {})['value']
 
     def archive_and_compact(self, session_id, compacted_messages, model_config_patch=None,
                             watermark=None, lock_holder=None, tail_count=0, carried_messages=None,
@@ -131,7 +131,7 @@ class RuntimeSessionCompressionMixin:
 
     def get_compression_lock_holder(self, session_id):
         self._session(session_id)
-        return self._apply('compression.lock.holder', {})['value']
+        return self._query('compression.lock.holder', {})['value']
 
     def record_compression_failure_cooldown(self, session_id, cooldown_until, error=None):
         self._session(session_id)
