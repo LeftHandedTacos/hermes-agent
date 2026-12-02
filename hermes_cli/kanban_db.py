@@ -3319,6 +3319,15 @@ def request_review(
                         "latest changes_requested event is missing or "
                         "malformed); pass reviewer= explicitly",
                     )
+                if reviewer is None:
+                    # First review with no explicit reviewer: reject to prevent
+                    # self-review (assignee stays as implementer, dispatcher
+                    # routes review back to the card's assignee).
+                    return _ret(
+                        False, "reviewer is required on kanban_request_review "
+                        "(no prior reviewer exists on this card; pass reviewer= "
+                        "to specify who should review)",
+                    )
             reviewer = _canonical_assignee(reviewer)
             # The actor is the run that did the work. ``assignee`` is the actor
             # only while a worker holds the card; on a never-claimed card it is
