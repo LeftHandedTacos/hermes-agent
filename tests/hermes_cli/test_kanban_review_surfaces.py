@@ -182,6 +182,7 @@ def test_domain_and_cli_review_handoffs_redact_before_persistence(
             summary=f"direct {secret}",
             metadata={"nested": [secret]},
             expected_run_id=direct_run.current_run_id,
+            reviewer="sdlc-review",
         )
         run = kb.latest_run(conn, direct_id)
         event = [
@@ -213,7 +214,7 @@ def test_domain_and_cli_review_handoffs_redact_before_persistence(
         cli_id = kb.create_task(conn, title="CLI redaction", assignee="builder")
     cli_output = kc.run_slash(
         f'request-review {cli_id} --summary "cli {secret}" '
-        f"--metadata '{{\"token\":\"{secret}\"}}'"
+        f"--metadata '{{\"token\":\"{secret}\"}}' --reviewer sdlc-review"
     )
     assert "Requested review" in cli_output
     assert secret not in cli_output
@@ -242,7 +243,7 @@ def test_cli_reopen_review_is_transition_first_and_redacts_reason(
     with kbc.connect() as conn:
         invalid_id = kb.create_task(conn, title="not review", assignee="builder")
         review_id = kb.create_task(conn, title="review", assignee="builder")
-        assert kb.request_review(conn, review_id, summary="ready")
+        assert kb.request_review(conn, review_id, summary="ready", reviewer="sdlc-review")
 
     invalid_output = kc.run_slash(
         f'reopen-review {invalid_id} --reason "invalid {secret}"'
@@ -344,9 +345,11 @@ def test_goal_mode_review_handoff_cannot_bypass_judge(
         lambda *args, **kwargs: ("continue", "tests are missing", False, None, False),
     )
     output = kc.run_slash(f"request-review {cli_task} --summary 'Looks ready.'")
-    # The tools layer now rejects reviewer=None before reaching the goal judge
-    # (t_908aa37a: self-review prevention).
-    assert "reviewer is required" in output
+    # The CLI path runs the goal-mode judge BEFORE request_review, so a goal-mode card
+    # is stopped by the judge; the reviewer validation (tools layer / request_review)
+    # is the gate for a non-goal-mode card. Either way the handoff cannot bypass
+    # the goal gate.
+    assert "rejected by judge" in output
     with kbc.connect() as conn:
         cli_after = kb.get_task(conn, cli_task)
         assert cli_after is not None

@@ -309,6 +309,7 @@ def test_reopening_parent_retracts_review_and_blocks_approval(client):
             child_id,
             summary="ready",
             expected_run_id=implementation.current_run_id,
+            reviewer="sdlc-review",
         )
         active_review = kb.claim_review_task(conn, child_id)
         assert active_review is not None
@@ -412,6 +413,7 @@ def test_dashboard_reclaim_of_active_review_preserves_review_phase(client):
             task_id,
             summary="ready",
             expected_run_id=implementation.current_run_id,
+            reviewer="reviewer",
         )
         review = kb.claim_review_task(conn, task_id)
         assert review is not None
