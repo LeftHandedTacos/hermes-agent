@@ -229,6 +229,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self.max_bytes = max_bytes
         self.lock = threading.RLock()
         self.failure = None
+        self._read_only_query_supported = True
         self.path = Path(outbox_dir) / 'pending.json'
         make_user_dir(self.path.parent, mode=0o700, parents=True, exist_ok=True)
         if self.path.parent.is_symlink() or self.path.is_symlink():
@@ -311,6 +312,28 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     def _session(self, session_id):
         if session_id != self.scope['session_id']:
             raise WorkerPersistenceError('permission_denied')
+
+    def _query(self, operation, payload):
+        """Run a pure read-only worker operation without journaling in pending.json
+        or minting a sequenced worker_receipts row (sequence=0 fast path).
+        Falls back to sequenced _apply once if talking to an older pre-restart
+        owner that rejects sequence=0 with invalid_params."""
+        with self.lock:
+            if self.failure:
+                raise WorkerPersistenceError(self.failure)
+            if self.journal['pending']:
+                raise WorkerPersistenceError('pending_receipt')
+            if self._read_only_query_supported:
+                try:
+                    return self.rpc('worker.persist', **self.scope, sequence=0,
+                                    operation=operation, payload=payload)
+                except WorkerPersistenceError as exc:
+                    if str(exc) != 'invalid_params':
+                        raise
+                    result = self._apply(operation, payload)
+                    self._read_only_query_supported = False
+                    return result
+            return self._apply(operation, payload)
 
     def _apply(self, operation, payload):
         with self.lock:
@@ -419,11 +442,11 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     # compaction coverage); a missing one raised AttributeError inside a best-effort guard.
     def latest_conversation_role(self, session_id):
         self._session(session_id)
-        return self._apply('session.tail_role', {})['value']
+        return self._query('session.tail_role', {})['value']
 
     def get_message_role(self, session_id, row_id):
         self._session(session_id)
-        return self._apply('session.row_role', {'row_id': int(row_id)})['value']
+        return self._query('session.row_role', {'row_id': int(row_id)})['value']
 
     def get_compression_failure_cooldown_row(self, session_id):
         row = self.get_session(session_id)

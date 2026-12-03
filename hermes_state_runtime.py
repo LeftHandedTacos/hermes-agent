@@ -119,7 +119,10 @@ def begin_runtime_epoch(db, *, instance_id: str) -> int:
     def write(conn):
         conn.execute('''INSERT INTO runtime_epoch(singleton,epoch,instance_id) VALUES(1,1,?)
             ON CONFLICT(singleton) DO UPDATE SET epoch=runtime_epoch.epoch+1, instance_id=excluded.instance_id''', (instance_id,))
-        return conn.execute('SELECT epoch FROM runtime_epoch WHERE singleton=1').fetchone()[0]
+        epoch = conn.execute('SELECT epoch FROM runtime_epoch WHERE singleton=1').fetchone()[0]
+        from hermes_state_runtime_workers import prune_unreachable_terminal_receipts
+        prune_unreachable_terminal_receipts(conn, current_epoch=epoch)
+        return epoch
     return db._execute_write(write)
 
 
@@ -230,6 +233,8 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
             return None
         generation = session['runtime_generation'] + 1
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation, session_id))
+        from hermes_state_runtime_workers import prune_unreachable_terminal_receipts
+        prune_unreachable_terminal_receipts(conn, session_id=session_id)
         changed = conn.execute("UPDATE session_admissions SET status='started',owner_epoch=?,generation=? WHERE admission_id=? AND status='queued'", (epoch, generation, row['admission_id']))
         if changed.rowcount != 1:
             raise RuntimeStoreError('stale_generation')
@@ -922,9 +927,48 @@ def _worker_finish(db, conn, session_id, payload):
     return {'status': 'terminal'}
 
 
+WORKER_READ_ONLY_OPERATIONS = frozenset({
+    'session.context',
+    'session.tail_role',
+    'session.row_role',
+    'session.lifecycle',
+    'compression.context',
+    'compression.lineage',
+    'compression.boundary',
+    'compression.history',
+    'compression.watermark',
+    'compression.lock.holder',
+})
+
+
+def _query_worker_execution(db, *, epoch, execution_id, session_id, generation,
+                            operation, payload, handlers):
+    """Execute one pure read-only worker operation under ``db._read_ctx()`` without
+    acquiring the SQLite write lock or inserting a ``worker_receipts`` row."""
+    if not isinstance(operation, str) or operation not in WORKER_READ_ONLY_OPERATIONS or operation not in handlers:
+        raise RuntimeStoreError('invalid_params')
+    encoded = _json(payload)
+    if len(encoded.encode('utf-8', errors='surrogatepass')) > 4 * 1024 * 1024:
+        raise RuntimeStoreError('invalid_params')
+    def read(conn):
+        _epoch(conn, epoch)
+        row = _worker_assignment(conn, execution_id, session_id, generation)
+        if row['owner_epoch'] != epoch:
+            raise RuntimeStoreError('stale_epoch')
+        if row['status'] not in ('registered', 'running'):
+            raise RuntimeStoreError('stale_generation')
+        return handlers[operation](db, conn, session_id, json.loads(encoded))
+    with db._read_ctx() as conn:
+        return read(conn)
+
+
 def mutate_worker_execution(db, *, epoch, execution_id, session_id, generation,
                             sequence, operation, payload):
-    """One closed durable mutation and receipt; never call a self-committing API here."""
+    """One closed durable mutation and receipt; never call a self-committing API here.
+
+    Pure read-only operations in :data:`WORKER_READ_ONLY_OPERATIONS` may pass ``sequence=0``
+    to run under a read-only connection without minting a ``worker_receipts`` row.
+    """
     from hermes_state_worker_context import (worker_context, worker_prompt, worker_row_role, worker_sidecars,
                                              worker_tail_role, worker_tool_names)
     from hermes_state_worker_compression import WORKER_COMPRESSION_HANDLERS
@@ -945,6 +989,10 @@ def mutate_worker_execution(db, *, epoch, execution_id, session_id, generation,
         **{name: (lambda db, conn, sid, p, op=name: _worker_turn(db, conn, sid, p, op))
            for name in ('turn.acquire', 'turn.renew', 'turn.release')},
     }
+    if type(sequence) is int and sequence == 0:
+        return _query_worker_execution(db, epoch=epoch, execution_id=execution_id, session_id=session_id,
+                                       generation=generation, operation=operation, payload=payload,
+                                       handlers=handlers)
     return apply_worker_receipt(db, epoch=epoch, execution_id=execution_id, session_id=session_id,
                                 generation=generation, sequence=sequence, operation=operation,
                                 payload=payload, handlers=handlers)

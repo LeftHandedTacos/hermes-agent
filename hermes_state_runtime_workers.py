@@ -102,10 +102,80 @@ def compact_terminal_receipts(conn, execution_id):
 
 
 def _compact(conn, execution_id):
-    conn.execute("UPDATE worker_receipts SET result_json=? WHERE execution_id=? AND json_valid(result_json) "
-                 "AND (json_type(result_json, '$.messages') IS NOT NULL "
-                 "OR json_type(result_json, '$.session') IS NOT NULL)",
-                 (json.dumps(RETIRED_RECEIPT), execution_id))
+    """Shrink large read-only receipt payloads on terminal transition while keeping
+    ``execution.finish`` (``$.status='terminal'``), ``compression.publish``
+    (``$.worker_assignment``), and active-epoch mutation acknowledgements replayable."""
+    conn.execute(
+        "UPDATE worker_receipts SET result_json=? WHERE execution_id=? "
+        "AND CASE WHEN json_valid(result_json) THEN ("
+        "json_type(result_json, '$.messages') IS NOT NULL "
+        "OR json_type(result_json, '$.session') IS NOT NULL "
+        "OR json_type(result_json, '$.readable_ids') IS NOT NULL "
+        "OR json_type(result_json, '$.lineage') IS NOT NULL"
+        ") ELSE 0 END",
+        (json.dumps(RETIRED_RECEIPT), execution_id),
+    )
+
+
+_ESSENTIAL_TERMINAL_RECEIPT_SQL = (
+    "CASE WHEN json_valid(result_json) THEN ("
+    "json_extract(result_json, '$.status') IS 'terminal' "
+    "OR json_type(result_json, '$.worker_assignment.parent') IS NOT NULL"
+    ") ELSE 0 END"
+)
+
+
+def prune_unreachable_terminal_receipts(conn, *, current_epoch=None, session_id=None,
+                                        older_than_seconds=None) -> int:
+    """Delete non-essential ``worker_receipts`` rows for terminal executions that can no longer
+    be reached by ``apply_worker_receipt()`` (or whose ended session has aged past the retry
+    horizon).
+
+    A terminal execution cannot be re-adopted (``adopt_worker_execution`` refuses
+    ``stale_generation``), so once ``owner_epoch < current_epoch`` or
+    ``generation < sessions.runtime_generation``, ``apply_worker_receipt()`` rejects every call
+    with ``stale_epoch``/``stale_generation`` before reading ``worker_receipts``. Keeping only
+    the closing ``execution.finish`` receipt (``$.status='terminal'``) and any
+    ``compression.publish`` rotation anchor (``$.worker_assignment.parent``) bounds terminal
+    storage to <= 1-2 tiny rows per execution while preserving ``terminal_worker_receipt()``
+    and ``worker_claim_origin()`` semantics.
+    """
+    import time
+
+    if session_id is not None:
+        cur = conn.execute(
+            "DELETE FROM worker_receipts WHERE execution_id IN ("
+            "SELECT w.execution_id FROM worker_executions w "
+            "JOIN sessions s ON s.id = w.session_id "
+            "WHERE w.session_id = ? AND w.status = 'terminal' "
+            "AND w.generation < s.runtime_generation"
+            f") AND NOT ({_ESSENTIAL_TERMINAL_RECEIPT_SQL})",
+            (session_id,),
+        )
+        return int(cur.rowcount or 0)
+
+    if current_epoch is None:
+        row = conn.execute('SELECT epoch FROM runtime_epoch WHERE singleton=1').fetchone()
+        current_epoch = row[0] if row is not None else None
+
+    clauses = ['w.generation < s.runtime_generation']
+    params: list = []
+    if current_epoch is not None:
+        clauses.append('w.owner_epoch < ?')
+        params.append(current_epoch)
+    if older_than_seconds is not None:
+        clauses.append('(s.ended_at IS NOT NULL AND s.ended_at < ?)')
+        params.append(time.time() - older_than_seconds)
+
+    cur = conn.execute(
+        "DELETE FROM worker_receipts WHERE execution_id IN ("
+        "SELECT w.execution_id FROM worker_executions w "
+        "JOIN sessions s ON s.id = w.session_id "
+        f"WHERE w.status = 'terminal' AND ({' OR '.join(clauses)})"
+        f") AND NOT ({_ESSENTIAL_TERMINAL_RECEIPT_SQL})",
+        params,
+    )
+    return int(cur.rowcount or 0)
 
 
 def retired_receipt(result_json):

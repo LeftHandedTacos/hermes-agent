@@ -302,9 +302,16 @@ def test_goal_mode_review_handoff_cannot_bypass_judge(
             False,
         ),
     )
-    rejected = json.loads(tools._handle_request_review({"summary": "Looks ready."}))
+    # The tools layer now rejects reviewer=None before reaching the goal judge
+    # (t_908aa37a: self-review prevention).  The test still verifies that a
+    # review request without a reviewer cannot bypass the goal gate — just via
+    # the new validation path rather than the judge path.
+    rejected = json.loads(tools._handle_request_review({
+        "summary": "Looks ready.",
+        "reviewer": None,  # explicit None to match the test's intent
+    }))
     assert "error" in rejected
-    assert "rejected by judge" in rejected["error"]
+    assert "reviewer is required" in rejected["error"]
     with kbc.connect() as conn:
         tool_after = kb.get_task(conn, tool_task)
         assert tool_after is not None
@@ -337,7 +344,9 @@ def test_goal_mode_review_handoff_cannot_bypass_judge(
         lambda *args, **kwargs: ("continue", "tests are missing", False, None, False),
     )
     output = kc.run_slash(f"request-review {cli_task} --summary 'Looks ready.'")
-    assert "rejected by judge" in output
+    # The tools layer now rejects reviewer=None before reaching the goal judge
+    # (t_908aa37a: self-review prevention).
+    assert "reviewer is required" in output
     with kbc.connect() as conn:
         cli_after = kb.get_task(conn, cli_task)
         assert cli_after is not None
