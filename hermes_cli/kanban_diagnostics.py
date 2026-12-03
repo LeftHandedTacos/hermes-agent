@@ -736,6 +736,43 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     )]
 
 
+def _rule_respawn_guarded_by_pr(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """A ``ready`` card whose recent comments cite a GitHub PR URL is respawn-guarded — the
+    dispatcher will not re-spawn it without a handoff event after the PR citation.
+    Gate/audit/merge cards (children of a done PR card in task_links) are exempt
+    because they cite the PR by design; if this fires for one, the deployed fix
+    has not landed yet.
+    """
+    from hermes_cli import kanban_db_dispatch as kbd
+    conn = kbd._open_conn()
+    try:
+        if kbd.check_respawn_guard(conn, str(_task_field(task, "id") or "")) == "active_pr":
+            task_id = str(_task_field(task, "id") or "")
+            assignee = _task_field(task, "assignee") or "default"
+            actions = [
+                _cli_hint("Lift with reassign chain",
+                          f"hermes kanban reassign {task_id} project-manager && hermes kanban reassign {task_id} {assignee}",
+                          suggested=True),
+            ]
+            return [Diagnostic(
+                kind="respawn_guarded_by_pr", severity="critical",
+                title=f"{task_id} is respawn-guarded by a recent PR URL in comments",
+                detail=(
+                    f"Task {task_id} has a GitHub PR URL in a comment from the last 24h. "
+                    f"The dispatcher will not re-spawn it until a handoff event follows. "
+                    f"This is a gate/audit card (child of a done PR card) — it cites the PR "
+                    f"by design, and the fix for this class of card is not yet deployed. "
+                    f"Lift with a reassign chain."
+                ),
+                actions=actions,
+                first_seen_at=now, last_seen_at=now, count=1,
+                data={"task_id": task_id},
+            )]
+    finally:
+        conn.close()
+    return []
+
+
 def _rule_stale_running(task, events, runs, now, cfg) -> list[Diagnostic]:
     """A ``running`` card whose claim expired >= cfg["stale_running_grace_seconds"]
     (default 1h) ago with no live recorded worker.
@@ -819,6 +856,7 @@ _RULES: list[RuleFn] = [
     _rule_stuck_in_blocked,
     _rule_block_unblock_cycling,
     _rule_stranded_in_ready,
+    _rule_respawn_guarded_by_pr,
     _rule_stale_running,
 ]
 

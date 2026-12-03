@@ -493,6 +493,15 @@ def _backdate_comments(conn, tid, seconds=60):
         )
 
 
+def _backdate_events(conn, tid, seconds=3600):
+    """Backdate task_events so handoff events fall outside the lift-cooldown."""
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE task_events SET created_at = created_at - ? WHERE task_id = ?",
+            (seconds, tid),
+        )
+
+
 def test_active_pr_guard_lifts_for_profile_handed_the_card_after_the_pr(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -556,6 +565,7 @@ def test_active_pr_guard_holds_through_same_profile_reassign_and_unassign(
         kb.add_comment(conn, tid, author="dev", body=pr_comment)
         _backdate_comments(conn, tid)
         assert kb.assign_task(conn, tid, "dev") is True
+        _backdate_events(conn, tid)  # handoff must be past the 5 min cooldown
         assert kbd.check_respawn_guard(conn, tid) == "active_pr"
         assert kb.reassign_task(conn, tid, "dev", reclaim_first=True) is True
         assert kbd.check_respawn_guard(conn, tid) == "active_pr"

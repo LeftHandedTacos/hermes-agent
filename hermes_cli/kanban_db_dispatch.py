@@ -79,6 +79,10 @@ DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 
 # Within this window a GitHub PR URL in a comment blocks re-spawn.
 _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
+# After a handoff-lift, no re-arm for this window — prevents a single
+# reassign chain from re-arming the PR guard repeatedly on gate/audit
+# lanes that cite PRs by design.
+_RESPAWN_GUARD_LIFT_COOLDOWN = 7200  # 2 hours
 
 _RESPAWN_GUARD_PR_URL_RE = re.compile(
     r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
@@ -1644,16 +1648,43 @@ def check_respawn_guard(
     #    now work on THAT PR — a closer or the implementer finishing it, not a
     #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
     #    so the worker that opened the PR is still not re-spawned against it.
+    #    Gate/audit/merge cards wired as task_links children of an existing
+    #    done PR subject cite PRs by design — exempt them entirely to avoid
+    #    perpetual re-arm on every verdict comment.
     pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
                 if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
     if pr_times:
-        # Strictly after: a same-second tie stays guarded (fail closed).
-        if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
-                conn, "task_events", task_id, max(pr_times),
-                "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
-            return None
-        return "active_pr"
+        # Gate/audit/merge exemption: is this card a child of a done PR card?
+        exempt = conn.execute(
+            "SELECT 1 FROM task_links l JOIN tasks t ON t.id = l.child_id "
+            "WHERE l.parent_id = ? AND t.status = 'done' LIMIT 1", (task_id,)
+        ).fetchone()
+        if exempt is None:
+            # Strictly after: a same-second tie stays guarded (fail closed).
+            if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
+                    conn, "task_events", task_id, max(pr_times),
+                    "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
+                return None
+            # Lift-cooldown: after a REAL handoff-lift (different profile), don't
+            # re-arm the PR guard within the cooldown window — prevents a single
+            # reassign chain from re-arming the PR guard repeatedly on gate/audit
+            # lanes that cite PRs by design. Only counts events where from != to
+            # (no-op reassigns, unassigns, and dispatcher default_assignee writes
+            # must not suppress the guard).
+            last_handoff = conn.execute(
+                "SELECT MAX(created_at) FROM task_events "
+                "WHERE task_id = ? AND created_at <= ? "
+                "AND kind IN ('assigned', 'changes_requested', 'review_reopened') "
+                "AND (kind != 'assigned' OR (payload IS NOT NULL AND json_extract(payload, '$.from') != json_extract(payload, '$.assignee'))) "
+                "AND (kind != 'assigned' OR json_extract(payload, '$.source') != 'kanban.default_assignee')",
+                (task_id, now),
+            ).fetchone()[0]
+            # Convert TEXT timestamps (written outside mutators, #97455) to epoch.
+            last_handoff_epoch = _kb._to_epoch(last_handoff) if last_handoff is not None else None
+            if last_handoff_epoch and now - last_handoff_epoch < _RESPAWN_GUARD_LIFT_COOLDOWN:
+                return None
+            return "active_pr"
 
     return None
 
