@@ -33,6 +33,69 @@ LOSS_RECORD_WAIT_S = 10
 WORKER_POPEN = {'start_new_session': True, 'close_fds': True}
 
 
+# Connection-integrity / client-drop reasons: distinct from genuine worker-originated loss (ADR-0048).
+CONNECTION_INTEGRITY_ERROR_REASONS = frozenset({
+    'ws_disconnect', 'ws_orphan_reap', 'ws_client_disconnect', 'ws_send_deadline',
+    'ws_send_failed', 'owner_connection_lost', 'turn_lease_refresh_failed',
+})
+_VALID_WORKER_ERROR_REASONS = frozenset({'managed_worker_failed'}) | CONNECTION_INTEGRITY_ERROR_REASONS
+# Owner-initiated / viewer-disconnect stops that must not be recorded as a worker loss on a board card.
+_NON_LOSS_BOARD_REASONS = frozenset({
+    'managed_worker_stopped', 'stale_generation', 'ws_orphan_reap', 'ws_client_disconnect', 'ws_disconnect',
+})
+
+
+def classify_managed_worker_loss(exc, *, worker=None, ws_disconnect_reason=None):
+    """Classify a managed-worker exception at the connection/owner boundary first (ADR-0048 Option B).
+
+    Returns ``(reason, is_worker_originated_loss)``. A connection-integrity event (gateway WS drop,
+    client-gone orphan interrupt, owner-connection loss) or an owner-requested Stop never collapses
+    into bare ``managed_worker_failed``.
+    """
+    from storage_user_copy import error_type_name
+
+    if isinstance(ws_disconnect_reason, str) and ws_disconnect_reason in CONNECTION_INTEGRITY_ERROR_REASONS:
+        return ws_disconnect_reason, False
+    if isinstance(exc, AuthorityRefusal) and exc.reason in CONNECTION_INTEGRITY_ERROR_REASONS:
+        return exc.reason, False
+    if isinstance(exc, asyncio.CancelledError):
+        return 'CancelledError', False
+    stop_cause = getattr(worker, 'stop_cause', None) if worker is not None else None
+    if isinstance(exc, AuthorityRefusal) and exc.reason in ('managed_worker_stopped', 'stale_generation'):
+        if isinstance(stop_cause, str) and stop_cause in CONNECTION_INTEGRITY_ERROR_REASONS:
+            return stop_cause, False
+        return exc.reason, False
+    worker_stopped = bool(worker is not None and getattr(getattr(worker, 'stop', None), 'is_set', lambda: False)())
+    if worker_stopped and (isinstance(exc, EOFError) or (
+            isinstance(exc, AuthorityRefusal) and exc.reason == 'managed_worker_failed')):
+        if isinstance(stop_cause, str) and stop_cause in CONNECTION_INTEGRITY_ERROR_REASONS:
+            return stop_cause, False
+        return 'managed_worker_stopped', False
+    return (exc.reason if isinstance(exc, AuthorityRefusal) else error_type_name(exc)), True
+
+
+def _classify_and_log_managed_loss(authority, ref, worker, exc):
+    """Classify *exc* at the connection/owner boundary first and log accordingly (ADR-0048)."""
+    import logging
+
+    live_session = getattr(authority, 'sessions', {}).get(ref.session_id)
+    ws_reason = getattr(worker, 'ws_disconnect_reason', None) or getattr(live_session, 'ws_disconnect_reason', None)
+    reason, is_worker_loss = classify_managed_worker_loss(exc, worker=worker, ws_disconnect_reason=ws_reason)
+    if is_worker_loss:
+        logging.getLogger(__name__).warning('Managed worker lost: %s', reason)
+    else:
+        logging.getLogger(__name__).info('Managed worker ended at connection/owner boundary: %s', reason)
+    return reason
+
+
+def _error_frame_reason(frame):
+    """Return the validated error reason for a worker error frame, else None."""
+    if (frame.get('type') == 'error' and set(frame) == {'type', 'reason'}
+            and frame.get('reason') in _VALID_WORKER_ERROR_REASONS):
+        return frame['reason']
+    return None
+
+
 class ManagedExecutionUnknown(RuntimeError):
     """The committed unknown verdict stops the FIFO without forging failed settlement."""
 
@@ -172,6 +235,8 @@ class ManagedWorker:
         self.stopped_at = None
         # The gateway restart/shutdown reason when that stop (not a user's) signalled this worker.
         self.stop_cause = None
+        # Connection-integrity cause recorded when a client/WS drop triggered this worker's stop.
+        self.ws_disconnect_reason = None
         self.writer = threading.Thread(target=self._write_controls, name='managed-control-writer', daemon=True)
         # One dedicated reader thread per worker (never the loop's shared default executor, which
         # parked pipe reads would exhaust). It reads one frame per demand, so the pipe keeps its
@@ -297,7 +362,12 @@ class ManagedWorker:
             stopper.cancel()
             arrived.cancel()
 
-    def interrupt(self):
+    def interrupt(self, *, cause=None):
+        if isinstance(cause, str) and cause:
+            if self.stop_cause is None:
+                self.stop_cause = cause
+            if cause in CONNECTION_INTEGRITY_ERROR_REASONS and self.ws_disconnect_reason is None:
+                self.ws_disconnect_reason = cause
         self.control({'type': 'stop'})
 
     def respond(self, kind, prompt_id, value):
@@ -365,13 +435,13 @@ class ManagedWorker:
             self.process.stderr.close()
 
 
-def interrupt_managed(authority, actor, ref, generation):
+def interrupt_managed(authority, actor, ref, generation, *, cause=None):
     worker = getattr(authority, '_managed_workers', {}).get(ref.session_id)
     if worker is None:
         return False
     authority.authorize(actor, ref, 'session:control')
     authority.check_approval_generation(ref.session_id, generation)
-    worker.control({'type': 'stop'})
+    worker.interrupt(cause=cause)
     return True
 
 
@@ -570,7 +640,7 @@ def _record_lost_attempt(authority, policy, exc, reason, scope):
     superseded generation is not a loss. Tracked, so retirement joins the write.
     """
     if (not getattr(policy, 'kanban_json', None) or isinstance(exc, asyncio.CancelledError)
-            or reason in ('managed_worker_stopped', 'stale_generation')):
+            or reason in _NON_LOSS_BOARD_REASONS):
         return None
     from gateway.session_kanban import record_worker_loss
     from gateway.session_runtime_workers import track_mutation
@@ -736,8 +806,8 @@ async def execute_managed(authority, ref, row, policy):
             with authority.sessions[ref.session_id].event_stream.lock:
                 if _prompt_frame(authority, ref, row, worker, frame):
                     continue
-            if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
-                raise AuthorityRefusal('managed_worker_failed')
+            if (error_reason := _error_frame_reason(frame)) is not None:
+                raise AuthorityRefusal(error_reason)
             kind = frame.get('type')
             if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
                 continue
@@ -768,10 +838,7 @@ async def execute_managed(authority, ref, row, policy):
                 return accepted['final_response']
             raise AuthorityRefusal('invalid_worker_frame')
     except (Exception, asyncio.CancelledError) as exc:
-        import logging
-        from storage_user_copy import error_type_name
-        reason = exc.reason if isinstance(exc, AuthorityRefusal) else error_type_name(exc)
-        logging.getLogger(__name__).warning('Managed worker lost: %s', reason)
+        reason = _classify_and_log_managed_loss(authority, ref, worker, exc)
         if scope is None:
             if isinstance(exc, asyncio.CancelledError) or (
                     isinstance(exc, AuthorityRefusal) and exc.reason == 'managed_worker_stopped'):

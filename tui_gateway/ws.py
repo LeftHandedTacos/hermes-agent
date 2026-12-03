@@ -137,6 +137,23 @@ except ImportError:  # pragma: no cover - starlette is a required install path
     _WebSocketDisconnect = Exception  # type: ignore[assignment]
 
 
+def _classify_ws_send_error(exc: BaseException) -> str:
+    """Classify a server->client WS send failure at the connection boundary (ADR-0048).
+
+    A dead-client disconnect (WebSocketDisconnect / reset / broken pipe) and a stalled-socket
+    deadline are connection-integrity events, never bare worker failures.
+    """
+    if isinstance(exc, TimeoutError):
+        return "ws_send_deadline"
+    if (
+        isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError))
+        or (_WebSocketDisconnect is not Exception and isinstance(exc, _WebSocketDisconnect))
+        or type(exc).__name__ == "WebSocketDisconnect"
+    ):
+        return "ws_client_disconnect"
+    return "ws_send_error"
+
+
 class WSTransport:
     """Per-connection WS transport. ``write`` is safe from any thread *other than* the loop thread owning the
     socket (pool workers marshal onto the loop and block on the future); from the loop thread itself it would
@@ -155,6 +172,7 @@ class WSTransport:
         #: The served profile home whose skin this peer follows (None = the launch home); see change_watcher.
         self.skin_home: str | None = None
         self._closed = False
+        self._send_failure_reason: str | None = None
         # Token-coalescing buffer. The lock guards the buffer + "armed" flag against worker threads
         # calling write(); the timer handle is only ever touched on the loop thread.
         self._token_lock = threading.Lock()
@@ -214,7 +232,14 @@ class WSTransport:
             return not self._closed
         except Exception as exc:
             self._closed = True
-            _log.warning("ws write failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
+            self._record_send_failure(_classify_ws_send_error(exc))
+            _log.warning(
+                "ws write failed peer=%s error_type=%s classification=%s error=%s",
+                self._peer,
+                type(exc).__name__,
+                self._send_failure_reason,
+                exc,
+            )
             return False
 
     def _arm_token_flush(self) -> None:  # loop thread
@@ -231,9 +256,23 @@ class WSTransport:
             if batch and not self._closed:
                 self._loop.create_task(self._safe_send_many(batch))
 
+    def _record_send_failure(self, reason: str) -> None:
+        if self._send_failure_reason is None:
+            self._send_failure_reason = reason
+
     @property
     def closed(self) -> bool:
         return self._closed
+
+    @property
+    def send_failure_reason(self) -> str | None:
+        """First classified send failure on this transport, or None if no send failed."""
+        return self._send_failure_reason
+
+    @property
+    def is_client_disconnect(self) -> bool:
+        """True when send failed because the peer disconnected (connection-integrity event)."""
+        return self._send_failure_reason == "ws_client_disconnect"
 
     @property
     def ws(self) -> Any:
@@ -286,6 +325,7 @@ class WSTransport:
                     # batches bail, and close the socket so handle_ws's read loop ends and its teardown
                     # (session detach/reap, client reconnect) runs. See #106369.
                     self._closed = True
+                    self._record_send_failure("ws_send_deadline")
                     _log.warning("ws send deadline exceeded (socket stalled, loop responsive) peer=%s deadline=%ss — closing",
                                  self._peer, _WS_SEND_DEADLINE_S)
                     self._loop.create_task(self._close_socket(1011, "send deadline"))
@@ -297,7 +337,15 @@ class WSTransport:
                 except Exception as exc:
                     # Latch while holding the writer lock so queued batches observe the failure first.
                     self._closed = True
-                    _log.warning("ws send failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
+                    classification = _classify_ws_send_error(exc)
+                    self._record_send_failure(classification)
+                    _log.warning(
+                        "ws send failed peer=%s error_type=%s classification=%s error=%s",
+                        self._peer,
+                        type(exc).__name__,
+                        classification,
+                        exc,
+                    )
                     return
 
     def close(self) -> None:  # loop thread (handle_ws finally), so the TimerHandle is safe
@@ -310,6 +358,7 @@ class WSTransport:
         """Close from any thread and drop the socket with 1011 so the client reconnects and replays
         (fanout overflow). One-shot: N mirrored sessions overflowing on this socket schedule one close."""
         self._closed = True
+        self._record_send_failure("ws_fanout_overflow")
         with self._token_lock:
             if self._abort_requested:
                 return
@@ -428,6 +477,11 @@ def _start_backend_liveness() -> None:
 class _SendFailed(Exception):
     """Raised by handle_ws._reply when a reply could not be written: ends the read loop."""
 
+    def __init__(self, reason: str = "ws_send_failed", *, classification: str | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.classification = classification
+
 
 async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: str | None = None,
                     operator: bool = False) -> None:
@@ -443,10 +497,11 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         """write_async; on failure record *reason*, log *msg* and end the read loop."""
         nonlocal disconnect_reason, send_failures
         if not await transport.write_async(frame):
-            disconnect_reason = reason
+            classification = getattr(transport, "send_failure_reason", None)
+            disconnect_reason = f"{reason}({classification})" if classification else reason
             send_failures += 1
             _log.warning(msg, *args)
-            raise _SendFailed
+            raise _SendFailed(reason, classification=classification)
 
     def _error(code: int, message: str, req_id: Any) -> dict:
         return {"jsonrpc": "2.0", "error": {"code": code, "message": message}, "id": req_id}
@@ -748,8 +803,14 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             # ones go to the grace-windowed orphan reaper (a quick resume cancels it). Offloaded: worker.close()
             # blocks (terminate + waits) plus a sync DB write, which inline would freeze the loop for every peer.
             try:
+                classify_end_reason = getattr(server, "_classify_ws_teardown_end_reason", None)
+                teardown_end_reason = (
+                    classify_end_reason(transport, disconnect_reason=disconnect_reason)
+                    if callable(classify_end_reason)
+                    else "ws_disconnect"
+                )
                 reaped_sessions, detached_sessions = await asyncio.to_thread(
-                    server._close_sessions_for_transport, transport, end_reason="ws_disconnect"
+                    server._close_sessions_for_transport, transport, end_reason=teardown_end_reason
                 )
             except Exception:
                 _log.exception("ws transport teardown failed peer=%s", peer)

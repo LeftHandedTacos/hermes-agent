@@ -41,7 +41,7 @@ class DurableTurnLease:
     """
 
     def __init__(self, agent, db, session_id: str, holder: str, *, expires_at: Optional[float] = None,
-                 persistence=None) -> None:
+                 persistence=None, on_refresh_failure=None, on_release_failure=None) -> None:
         self.agent = agent
         self.db = db
         self.persistence = persistence  # the owner's interface handle; None when ``db`` is a client store
@@ -56,6 +56,14 @@ class DurableTurnLease:
         self._lock = threading.Lock()
         self.turn_active = False
         self.interrupt_message: Optional[str] = None
+        # Structured observability for ADR-0048: refresh failure -> owner-side interrupt; release
+        # failure -> observable without double-counting as a worker loss.
+        self.refresh_failure_reason: Optional[str] = None
+        self.refresh_error: Optional[BaseException] = None
+        self.release_failed: bool = False
+        self.release_error: Optional[BaseException] = None
+        self._on_refresh_failure = on_refresh_failure
+        self._on_release_failure = on_release_failure
         self.watchdog = None  # TurnLivenessWatchdog when configured
         self.timer_handles: list = []  # periodic_scheduler handles, cancelled in join_threads
 
@@ -115,37 +123,87 @@ class DurableTurnLease:
         # The watchdog holds this lease's bound methods: drop it so the finished turn frees by refcount.
         self.timer_handles, self.watchdog = [], None
 
-    def release(self) -> None:
-        """Release the row and drop the agent's holder attrs (only if they still name this lease)."""
+    def release(self, *, raise_on_error: bool = False) -> bool:
+        """Release the row and drop the agent's holder attrs (only if they still name this lease).
+
+        Returns True on clean release, False when release failed (recorded on ``release_failed`` /
+        ``release_error`` and logged — observable without double-counting as a loss; ADR-0048).
+        """
         agent = self.agent
+        released = True
         try:
             if self.persistence is not None:
                 self.persistence.coordination.release_turn_lease(session_id=self.session_id, holder=self.holder)
             else:
                 self.db.release_session_turn_lease(self.session_id, self.holder)
-        except Exception:
-            logger.error("Failed to release session turn lease: %s", self.session_id, exc_info=True)
+            self.release_failed = False
+            self.release_error = None
+        except Exception as exc:
+            released = False
+            self.release_failed = True
+            self.release_error = exc
+            logger.error(
+                "Failed to release session turn lease: %s (after_refresh_failure=%s, error_type=%s)",
+                self.session_id,
+                self.refresh_failure_reason is not None,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            self._notify_release_failure(exc)
+            if raise_on_error:
+                self._clear_agent_holder_attrs(agent)
+                raise
+        self._clear_agent_holder_attrs(agent)
+        return released
+
+    def _clear_agent_holder_attrs(self, agent) -> None:
         if getattr(agent, "_active_session_turn_lease_holder", None) == self.holder:
             agent._active_session_turn_lease_holder = None
             agent._active_session_turn_lease_ttl_seconds = None
+
+    def _notify_release_failure(self, exc: BaseException) -> None:
+        hook = self._on_release_failure or getattr(self.agent, "_on_turn_lease_release_failure", None)
+        if callable(hook):
+            try:
+                hook(self.session_id, exc)
+            except Exception:
+                logger.debug("Turn lease release failure hook raised", exc_info=True)
+
+    def _notify_refresh_failure(self, reason: str, exc: Optional[BaseException]) -> None:
+        hook = self._on_refresh_failure or getattr(self.agent, "_on_turn_lease_refresh_failure", None)
+        if callable(hook):
+            try:
+                hook(self._current_session_id(), reason, exc)
+            except Exception:
+                logger.debug("Turn lease refresh failure hook raised", exc_info=True)
 
     def is_turn_active(self) -> bool:
         with self._lock:
             return self.turn_active
 
-    def _interrupt_turn(self, message: str) -> None:
+    def _interrupt_turn(
+        self, message: str, *, failure_reason: Optional[str] = None, error: Optional[BaseException] = None
+    ) -> None:
         """Lease-loss interrupts fire UNCONDITIONALLY (no generation claim): a lost lease means
         this process no longer owns the session. Only the watchdog's stalls can be spuriously stale."""
+        interrupted = False
         with self._lock:
             if self.stop.is_set() or not self.turn_active:
                 return
             self.interrupt_message = message
+            if failure_reason is not None:
+                self.refresh_failure_reason = failure_reason
+                self.refresh_error = error
+            interrupted = True
             try:
                 self.agent.interrupt(message, hard_cancel=True, tool_reason=_REASON_LEASE_LOST)
             except Exception:
+                logger.debug("Turn lease interrupt call raised; latching fallback interrupt flags", exc_info=True)
                 self.agent._interrupt_requested = True
                 self.agent._interrupt_message = message
                 self.agent._tool_interrupt_reason = _REASON_LEASE_LOST
+        if interrupted and failure_reason is not None:
+            self._notify_refresh_failure(failure_reason, error)
 
     def commit_liveness_abort(self, snapshot, message: str) -> bool:
         """Commit point for the watchdog's stall observation.
@@ -198,10 +256,14 @@ class DurableTurnLease:
             if agent._execution_thread_id is not None:
                 _set_interrupt(False, agent._execution_thread_id)
 
-    def _stop_on_exhausted_authority(self) -> bool:
+    def _stop_on_exhausted_authority(self, error: Optional[BaseException] = None) -> bool:
         """State.db stayed locked until no renewal can land before the row expires: stop now."""
         logger.warning("Session turn lease refresh stayed locked through its lifetime: %s", self._current_session_id())
-        self._interrupt_turn("Session turn lease could not be refreshed; stopping to protect the transcript.")
+        self._interrupt_turn(
+            "Session turn lease could not be refreshed; stopping to protect the transcript.",
+            failure_reason="lock_exhausted",
+            error=error,
+        )
         return False
 
     def refresh_tick(self):
@@ -246,7 +308,10 @@ class DurableTurnLease:
             logger.error(
                 "Lost session turn lease while turn is active: %s", self._current_session_id()
             )
-            self._interrupt_turn("Session turn lease lost; stopping to protect the transcript.")
+            self._interrupt_turn(
+                "Session turn lease lost; stopping to protect the transcript.",
+                failure_reason="lease_lost",
+            )
         except Exception as exc:
             if self.stop.is_set():
                 return False
@@ -256,7 +321,7 @@ class DurableTurnLease:
                 # The scheduler will not try again until one interval from now. If that attempt
                 # could not finish before the row expiry, stop before a successor can claim it.
                 if time.time() + self.refresh_interval + _REFRESH_EXPIRY_MARGIN_S >= self._authority_deadline:
-                    return self._stop_on_exhausted_authority()
+                    return self._stop_on_exhausted_authority(error=exc)
                 logger.warning(
                     "Session turn lease refresh hit a SQLite lock; will retry: %s",
                     self._current_session_id(),
@@ -266,7 +331,9 @@ class DurableTurnLease:
                 "Failed to refresh session turn lease: %s", self._current_session_id(), exc_info=True,
             )
             self._interrupt_turn(
-                "Session turn lease could not be refreshed; stopping to protect the transcript."
+                "Session turn lease could not be refreshed; stopping to protect the transcript.",
+                failure_reason="refresh_error",
+                error=exc,
             )
         return False
 

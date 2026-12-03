@@ -456,6 +456,9 @@ def test_automatic_desktop_cleanup_preserves_sibling_and_releases_sole_owner_lea
         reasons = (
             "ws_orphan_reap",
             "ws_disconnect",
+            "ws_client_disconnect",
+            "ws_send_deadline",
+            "ws_send_failed",
             "idle_timeout",
             "lru_evict",
             "tui_shutdown",
