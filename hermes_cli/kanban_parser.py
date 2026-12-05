@@ -335,7 +335,7 @@ _SPECS = [
     _cmd("request-review", [
         _TASK_ID,
         _arg("--summary", help="What was implemented and how it was verified — shown to the reviewer."),
-        _arg("--reviewer", help="Optional reviewer profile; reassigns the task before review dispatch."),
+        _arg("--reviewer", help="Reviewer profile that owns the review; required for a first review (a reviewer-less request is refused so it can never self-route)."),
         _arg("--metadata", help="JSON object with structured reviewer handoff facts."),
         _arg("--force", action="store_true",
              help="Override the live-claim guard: move a running, claimed "

@@ -888,6 +888,14 @@ def _handle_request_review(args: dict, **kw) -> str:
     metadata = _stamp_worker_session_metadata(tid, metadata)
     # Reviewer is model-supplied free text stored durably on the event payload.
     reviewer = _redact_opt(args.get("reviewer") or None)
+    if reviewer is None:
+        raise _Reject(
+            "reviewer is required for kanban_request_review. "
+            "Pass reviewer=<profile-name> to request review from a specific profile. "
+            "Self-review (reviewer=None → dispatcher routes to assignee) is rejected "
+            "because it produces 42 % of review_requested events and 136 self-review "
+            "collisions across 68 cards. To decline review, use kanban_block with "
+            "kind=capability or kanban_request_changes instead.")
     if reviewer:
         from hermes_cli.profiles import list_profile_names, profile_exists
 

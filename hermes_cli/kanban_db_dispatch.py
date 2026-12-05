@@ -2305,9 +2305,9 @@ def _tick_spawn_budget(
             result.memory_pressure = "elevated"
             _kb._log.warning(
                 "kanban dispatch: burst throttle limiting to %d workers this tick (spawn_budget=%d, spawn_per_tick=%d)",
-                spawn_per_tick, spawn_budget, spawn_per_tick
+                spawn_per_tick_cfg, spawn_budget, spawn_per_tick_cfg
             )
-            spawn_budget = spawn_per_tick
+            spawn_budget = spawn_per_tick_cfg
     
     return True, spawn_budget
 
@@ -2486,6 +2486,29 @@ def _dispatch_once_locked(
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
             continue
+        # Safety net: reject review tasks assigned to their own implementer.
+        # When kanban_request_review was called with reviewer=None, the assignee
+        # column was never updated (it stays on the original implementer), so
+        # the dispatcher would route the review back to the implementer — a
+        # self-review that caused 42 % of review_requested events and 136
+        # self-review collisions across 68 cards (t_908aa37a). The tools-layer
+        # fix (kanban_tools.py) now rejects reviewer=None outright; this check
+        # is the defense-in-depth gate in case the tools layer is bypassed
+        # (direct SQL, future refactor, or a legacy row).
+        reviewer_event = conn.execute(
+            "SELECT payload FROM task_events "
+            "WHERE task_id = ? AND kind = 'review_requested' "
+            "ORDER BY id DESC LIMIT 1", (row["id"],)
+        ).fetchone()
+        if reviewer_event is not None:
+            import json as _json
+            try:
+                reviewer = _json.loads(reviewer_event["payload"]).get("reviewer")
+            except (TypeError, ValueError):
+                reviewer = None
+            if reviewer is None:
+                result.skipped_unassigned.append(row["id"])
+                continue
         if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
             spawned += 1
     return result

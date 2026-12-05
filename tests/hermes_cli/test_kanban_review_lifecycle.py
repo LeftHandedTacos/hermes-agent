@@ -149,6 +149,7 @@ def test_repeated_review_requests_never_triage(kanban_home: Path) -> None:
             ok = kb.request_review(
                 conn, tid,
                 summary="pass complete",
+                reviewer="sdlc-review",
                 expected_run_id=run_id,
             )
             assert ok is True
@@ -220,7 +221,7 @@ def test_request_review_refuses_to_clear_live_claim_without_ownership(
 
         # 2) Worker path: proving ownership via expected_run_id works.
         assert kb.request_review(
-            conn, tid, summary="done", expected_run_id=claimed.current_run_id,
+            conn, tid, summary="done", reviewer="sdlc-review", expected_run_id=claimed.current_run_id,
         ) is True
         assert kb.get_task(conn, tid).status == "review"
 
@@ -228,7 +229,7 @@ def test_request_review_refuses_to_clear_live_claim_without_ownership(
     with kbc.connect() as conn:
         tid2 = kb.create_task(conn, title="forced", assignee="worker")
         assert kb.claim_task(conn, tid2) is not None
-        assert kb.request_review(conn, tid2, summary="override", force=True) is True
+        assert kb.request_review(conn, tid2, summary="override", reviewer="sdlc-review", force=True) is True
         assert kb.get_task(conn, tid2).status == "review"
 
 
@@ -292,7 +293,7 @@ def test_request_review_whitespace_only_summary_does_not_crash(
         kb.claim_task(conn, tid)
         run_id = kb.get_task(conn, tid).current_run_id
 
-        ok = kb.request_review(conn, tid, summary=blank, expected_run_id=run_id)
+        ok = kb.request_review(conn, tid, summary=blank, reviewer="sdlc-review", expected_run_id=run_id)
         assert ok is True
         assert kb.get_task(conn, tid).status == "review"
 
@@ -315,7 +316,7 @@ def test_complete_task_closes_review_to_done(kanban_home: Path) -> None:
         tid = kb.create_task(conn, title="approve me", assignee="worker")
         kb.claim_task(conn, tid)
         kb.request_review(
-            conn, tid, summary="ready",
+            conn, tid, summary="ready", reviewer="sdlc-review",
             expected_run_id=kb.get_task(conn, tid).current_run_id,
         )
         assert kb.get_task(conn, tid).status == "review"
@@ -351,7 +352,7 @@ def test_review_requested_event_is_claimable_for_wake(kanban_home: Path) -> None
         )
         kb.claim_task(conn, tid)
         kb.request_review(
-            conn, tid, summary="please review",
+            conn, tid, summary="please review", reviewer="sdlc-review",
             expected_run_id=kb.get_task(conn, tid).current_run_id,
         )
 
@@ -394,7 +395,7 @@ def test_review_dispatch_gate_prevents_phantom_reviewer(
         tid = kb.create_task(conn, title="park", assignee="worker")
         kb.claim_task(conn, tid)
         kb.request_review(
-            conn, tid, summary="done",
+            conn, tid, summary="done", reviewer="sdlc-review",
             expected_run_id=kb.get_task(conn, tid).current_run_id,
         )
         assert kb.get_task(conn, tid).status == "review"
@@ -450,7 +451,7 @@ def test_active_pr_guard_skipped_for_review_lane_but_defers_ready_lane(
         assert claimed is not None
         kb.add_comment(conn, review_id, author="worker", body=pr_comment)
         assert kb.request_review(
-            conn, review_id, summary="PR ready",
+            conn, review_id, summary="PR ready", reviewer="sdlc-review",
             expected_run_id=claimed.current_run_id,
         )
         # Ready-lane task with the same fresh PR comment.
@@ -662,7 +663,7 @@ def test_review_dispatch_preserves_task_skills_and_adds_reviewer_skill(
         assert kb.request_review(
             conn,
             task_id,
-            summary="ready",
+            summary="ready", reviewer="sdlc-review",
             expected_run_id=implementation.current_run_id,
         )
         monkeypatch.setattr(
@@ -711,7 +712,7 @@ def test_review_dispatch_honors_global_and_per_profile_caps(
             assert kb.request_review(
                 conn,
                 task_id,
-                summary="ready",
+                summary="ready", reviewer="sdlc-review",
                 expected_run_id=implementation.current_run_id,
             )
             review_ids.append(task_id)
@@ -800,7 +801,7 @@ def test_review_cycle_end_to_end(kanban_home: Path) -> None:
         # Pass 1: implement -> review.
         kb.claim_task(conn, tid)
         kb.request_review(
-            conn, tid, summary="v1",
+            conn, tid, summary="v1", reviewer="sdlc-review",
             expected_run_id=kb.get_task(conn, tid).current_run_id,
         )
         assert kb.get_task(conn, tid).status == "review"
@@ -810,7 +811,7 @@ def test_review_cycle_end_to_end(kanban_home: Path) -> None:
         assert kb.get_task(conn, tid).status == "ready"
         kb.claim_task(conn, tid)
         kb.request_review(
-            conn, tid, summary="v2",
+            conn, tid, summary="v2", reviewer="sdlc-review",
             expected_run_id=kb.get_task(conn, tid).current_run_id,
         )
         assert kb.get_task(conn, tid).status == "review"
@@ -837,7 +838,7 @@ def test_request_review_on_unclaimed_ready_synthesizes_run(kanban_home: Path) ->
         assert kb.get_task(conn, tid).status == "ready"
         assert kb.get_task(conn, tid).current_run_id is None
 
-        ok = kb.request_review(conn, tid, summary="done without a claim")
+        ok = kb.request_review(conn, tid, summary="done without a claim", reviewer="sdlc-review")
         assert ok is True
         assert kb.get_task(conn, tid).status == "review"
 
@@ -928,3 +929,64 @@ def test_synthesized_run_for_unassigned_card_keeps_null_profile(kanban_home: Pat
             "SELECT profile, outcome FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (tid,),
         ).fetchone()
         assert (run["outcome"], run["profile"]) == ("blocked", None)
+
+
+# ---------------------------------------------------------------------------
+# Null-reviewer regression: review_requested with no reviewer must NOT route
+# to the task's assignee (the self-review collision defect, t_908aa37a).
+# ---------------------------------------------------------------------------
+
+
+def test_request_review_without_reviewer_rejects_on_first_review(kanban_home: Path) -> None:
+    """The null-reviewer dispatcher defect (42% of review_requested events)
+    was caused by ``kanban_request_review`` allowing ``reviewer=None``, which
+    the dispatcher then routed back to the card's assignee — a self-review.
+
+    The fix: ``request_review`` must reject the first review if no explicit
+    ``reviewer`` is passed and there is no ``_prior_reviewer`` to fall back
+    to. Re-reviews (where ``_prior_reviewer`` returns a proven reviewer) still
+    work without an explicit ``reviewer`` arg — see
+    ``test_request_review_malformed_provenance_gets_distinct_reason``.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="no reviewer", assignee="worker")
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+
+        # First review without explicit reviewer -> rejected.
+        ok, reason = kb.request_review(
+            conn, tid,
+            summary="implementation done",
+            expected_run_id=run_id,
+            with_reason=True,
+        )
+        assert ok is False
+        assert "reviewer" in (reason or "").lower()
+        assert kb.get_task(conn, tid).status == "running"
+        assert _events(conn, tid, kind="review_requested") == []
+
+        # Same call with explicit reviewer -> succeeds.
+        ok = kb.request_review(
+            conn, tid,
+            summary="implementation done",
+            reviewer="sdlc-review",
+            expected_run_id=run_id,
+        )
+        assert ok is True
+        assert kb.get_task(conn, tid).status == "review"
+        ev = _events(conn, tid, kind="review_requested")[0][1]
+        assert ev["reviewer"] == "sdlc-review"
+        assert ev["implementer"] == "worker"
+
+
+def test_request_review_no_reviewer_rejected_on_unclaimed_ready(kanban_home: Path) -> None:
+    """A never-claimed ``ready`` task: ``request_review`` without an explicit
+    reviewer must also be rejected (the synthesised-run path does not bypass
+    the reviewer requirement).
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="ready no reviewer", assignee="worker")
+        ok, reason = kb.request_review(conn, tid, summary="done", with_reason=True)
+        assert ok is False
+        assert "reviewer" in (reason or "").lower()
+        assert kb.get_task(conn, tid).status == "ready"

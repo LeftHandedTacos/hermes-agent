@@ -204,7 +204,14 @@ _RECOVERABLE_END_REASONS_SQL = ", ".join(f"'{reason}'" for reason in _RECOVERABL
 # accident class but were historically only known to tui_gateway's _AUTOMATIC_SESSION_END_REASONS. See
 # #88197.
 _AUTOMATIC_END_REASONS = frozenset(_RECOVERABLE_END_REASONS) | {
-    "tui_shutdown", "ws_disconnect", "idle_timeout", "lru_evict"}
+    "tui_shutdown",
+    "ws_disconnect",
+    "ws_client_disconnect",
+    "ws_send_deadline",
+    "ws_send_failed",
+    "idle_timeout",
+    "lru_evict",
+}
 
 
 def is_automatic_end_reason(reason) -> bool:

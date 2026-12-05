@@ -126,8 +126,12 @@ DEFAULT_WORKFLOW = Workflow(
         "triage": ("todo", "ready"),
         "todo": ("triage", "scheduled", "ready"),
         "scheduled": ("triage", "todo", "ready"),
-        "ready": ("triage", "todo", "scheduled", "blocked", "review", "done"),
-        "running": ("triage", "todo", "scheduled", "ready", "blocked", "review", "done"),
+        # A manual move to Review is NOT a plain status move: the request_review verb
+        # refuses a reviewer-less first review (it would self-route back to the
+        # implementer), so Review is reached with an assignee/reviewer in the same
+        # patch. That extra input is why the Review column is drag_target=False.
+        "ready": ("triage", "todo", "scheduled", "blocked", "done"),
+        "running": ("triage", "todo", "scheduled", "ready", "blocked", "done"),
         "blocked": ("triage", "todo", "scheduled", "ready", "done"),
         # Known quirk kept for zero behavior change: review -> todo lands in ``ready``
         # (reopen_review_task ignores the requested target). Phase 1 fixes it.

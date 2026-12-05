@@ -57,7 +57,28 @@ def _notify_session_boundary(event_type: str, session_id: str | None, platform: 
 
 
 _SESSION_OWNERSHIP_UNAVAILABLE = "Hermes could not safely reserve this session. Try again."
-_AUTOMATIC_SESSION_END_REASONS = frozenset({"ws_orphan_reap", "ws_disconnect", "idle_timeout", "lru_evict", "tui_shutdown"})
+_WS_SEND_FAILURE_END_REASONS = frozenset({"ws_client_disconnect", "ws_send_deadline", "ws_send_failed"})
+_AUTOMATIC_SESSION_END_REASONS = (
+    frozenset({"ws_orphan_reap", "ws_disconnect", "idle_timeout", "lru_evict", "tui_shutdown"})
+    | _WS_SEND_FAILURE_END_REASONS
+)
+
+
+def _classify_ws_teardown_end_reason(
+    transport, *, disconnect_reason: str | None = None, default: str = "ws_disconnect"
+) -> str:
+    """Derive a distinct, debuggable WS teardown end reason at the connection boundary (ADR-0048)."""
+    failure = getattr(transport, "send_failure_reason", None)
+    if isinstance(failure, str):
+        if failure in ("ws_client_disconnect", "ws_send_deadline"):
+            return failure
+        if failure in ("ws_send_error", "ws_fanout_overflow"):
+            return "ws_send_failed"
+    if isinstance(disconnect_reason, str) and (
+        disconnect_reason.startswith("send_failed") or disconnect_reason == "ready_send_failed"
+    ):
+        return "ws_send_failed"
+    return default
 
 
 def _lease_metadata(live_session_id: str) -> dict:
@@ -1008,6 +1029,7 @@ def _schedule_ws_orphan_reap(
                 # generation's settlement polls shorten a later detachment.
                 current.pop("_client_gone_interrupt_requested", None)
                 current.pop("_client_gone_interrupt_polls", None)
+                current.pop("_ws_disconnect_reason", None)
                 _pending_ws_reaps.pop(sid, None)
                 return
             if _session_has_active_delegations(sid, current) or (
@@ -1084,6 +1106,11 @@ def _close_sessions_for_transport(transport, *, end_reason: str = "ws_disconnect
     another client attached keeps streaming and is neither parked nor reaped — a watcher leaving must not end the
     turn the remaining client is reading. Only the sessions left clientless take the historical
     close_on_disconnect / park-sentinel path, so a single-client disconnect behaves exactly as it always has."""
+    resolved_end_reason = (
+        _classify_ws_teardown_end_reason(transport, default=end_reason)
+        if end_reason == "ws_disconnect"
+        else end_reason
+    )
     clientless = _detach_transport_from_sessions(transport)
     reaped = detached = 0
     for sid, session in clientless:
@@ -1121,6 +1148,7 @@ def _close_sessions_for_transport(transport, *, end_reason: str = "ws_disconnect
                     _rebind_live_transport(sid, current, live[-1])
                 else:
                     current["transport"] = _detached_ws_transport
+                    current["_ws_disconnect_reason"] = resolved_end_reason
                     current.pop("_client_gone_interrupt_requested", None)
                     current.pop("_client_gone_interrupt_polls", None)
                     should_schedule_reap = True
@@ -1129,7 +1157,7 @@ def _close_sessions_for_transport(transport, *, end_reason: str = "ws_disconnect
                     with contextlib.suppress(Exception):
                         _schedule_ws_orphan_reap(sid)
         if claimed_for_teardown is not None:
-            reaped += _teardown_popped_session(claimed_for_teardown, end_reason=end_reason)
+            reaped += _teardown_popped_session(claimed_for_teardown, end_reason=resolved_end_reason)
         elif should_schedule_reap:
             detached += 1
     return reaped, detached
