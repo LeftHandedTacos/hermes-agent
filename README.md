@@ -241,3 +241,53 @@ for activation, daily use, dependency changes, and leaving the environment.
 MIT — see [LICENSE](LICENSE).
 
 Built by [Nous Research](https://nousresearch.com).
+
+---
+
+## Runtime Deploy
+
+The `scripts/runtime-deploy.sh` script replaces the manual 5-step deploy dance
+(preserve WIP → switch → restart → verify → rollback) with the same steps
+enforced as named gates.
+
+### Usage
+
+```bash
+scripts/runtime-deploy.sh \
+  --approved-by "engineer @ 2026-12-07T06:00:00" \
+  --target-sha <sha> \
+  --requires-sha <sha> \
+  [--force] \
+  [--dry-run] \
+  [--ntfy-topic <url>]
+```
+
+### Gates
+
+Gates run in order. Every gate aborts with a named reason.
+
+1. **AUTH** — `--approved-by` is required (runtime updates are never self-directed)
+2. **QUIET** — counts running kanban workers across all boards; aborts if > 0 unless `--force`
+3. **IDENTITY** — `--target-sha` is verified as an ancestor of every `--requires-sha`
+4. **PRESERVE** — live WIP committed to `wip/preserve-<timestamp>` (local only, never pushed)
+5. **RESTART** — both services restarted via `systemd-run --user --collect`
+6. **HEALTH** — services active + critical-module imports ok + `errors.log` clean of fixed fault class; on failure → **auto-rollback** to pre-deploy SHA + restart + report
+7. **RECORD** — deploy note written; ntfy fired if `--ntfy-topic` given
+
+### Rollback Drill
+
+Proven in scratch. The script:
+
+1. Records `pre_deploy_sha` before checkout
+2. Checks out `--target-sha` and restarts services
+3. Runs the health gate for `--healthy-mins` minutes
+4. If health fails:
+   - Stops both services
+   - Checks out `pre_deploy_sha`
+   - Restarts both services
+   - Reports rollback complete
+
+### First Real Use
+
+PR #6 (the owner-admission crash-class fix) on branch
+`fix/worker-receipt-timeout-reconciled` @ `4bc1adf7c4`.
