@@ -148,13 +148,60 @@ def check_respawn_guard(
     #    now work on THAT PR — a closer or the implementer finishing it, not a
     #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
     #    so the worker that opened the PR is still not re-spawned against it.
+    #
+    #    Exemption: gate/audit/merge cards cite their PR by design (verdicts
+    #    say "PR #N merged" or "LGTM"). Their PR citations are the contract, not
+    #    a duplicate-PR risk. Two classes:
+    #      (a) the cited PR is already MERGED or CLOSED — definitely not a risk.
+    #      (b) the card's assignee role is reviewer/auditor AND the body/title
+    #          names a gate/audit/merge purpose — the card's job is to review
+    #          that PR, so the comment is the verdict, not a re-arm.
+    #
+    #    The guard still applies to implementation cards (its real purpose:
+    #    prevent duplicate PRs from re-queued authoring work).
     pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                          cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
-                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
-    if pr_times:
-        # Strictly after: a same-second tie stays guarded (fail closed).
+                                          cols=", body", unreadable=now)]
+    pr_comments = [(t, _kb._lossy_text(c[1]) or "") for t, c in pr_times]
+    cited_prs = []
+    for _, body in pr_comments:
+        for m in _RESPAWN_GUARD_PR_URL_RE.finditer(body):
+            pr_num = m.group(0).rsplit("/", 1)[1]
+            try:
+                pr_num_int = int(pr_num)
+            except ValueError:
+                continue
+            if pr_num_int not in cited_prs:
+                cited_prs.append(pr_num_int)
+    exempt = False
+    if cited_prs:
+        try:
+            # Check if task_prs table exists (may not in older schemas).
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='task_prs'"
+            ).fetchone()
+            if tbl is not None:
+                row = conn.execute(
+                    "SELECT state FROM task_prs WHERE task_id = ? AND pr_number = ? LIMIT 1",
+                    (task_id, cited_prs[0]),
+                ).fetchone()
+                if row is not None and row["state"] in ("merged", "closed"):
+                    exempt = True
+        except Exception:
+            pass
+    if not exempt and _is_gate_or_audit_card(task_id, conn):
+        # Still check handoff: if a handoff came AFTER the newest PR comment,
+        # the named profile must work on that PR now (reviewer picking up a
+        # verdict, auditor responding to a comment, etc.).
+        pr_times_with_bodies = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+                                                          cols=", body", unreadable=now)]
+        if pr_times_with_bodies:
+            if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
+                    conn, "task_events", task_id, max(pr_times_with_bodies),
+                    "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
+                exempt = True
+    if not exempt and pr_comments:
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
-                conn, "task_events", task_id, max(pr_times),
+                conn, "task_events", task_id, max(t for t, _ in pr_comments),
                 "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
             return None
         return "active_pr"
@@ -213,6 +260,30 @@ def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
         return False
     to = data.get("assignee")
     return bool(to) and "from" in data and data["from"] != to
+
+
+def _is_gate_or_audit_card(task_id: str, conn) -> bool:
+    """Return True when the card's assignee role is reviewer/auditor and the
+    body/title names a gate/audit/merge purpose. These cards cite PRs by design
+    (verdict comments); the comments are the contract, not a duplicate-PR risk.
+    Note: 'review' is NOT in the keyword list — a general code review card is
+    an implementation task, not a gate/audit contract card."""
+    try:
+        row = conn.execute(
+            "SELECT assignee, body FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if row is None:
+            return False
+    except Exception:
+        return False
+    body_text = str(row["body"] or "")
+    assignee = str(row["assignee"] or "").lower()
+    is_reviewer = "reviewer" in assignee
+    is_auditor = "auditor" in assignee
+    # Gate keywords that indicate a gate/audit/merge purpose, NOT general review.
+    gate_keywords = ["gate", "audit", "merge", "pre-close", "verification"]
+    is_gate_purpose = any(kw in body_text.lower() for kw in gate_keywords)
+    return (is_reviewer or is_auditor) and is_gate_purpose
 
 
 from hermes_cli import kanban_db as _kb

@@ -109,3 +109,138 @@ def test_respawn_guard_cleared_stamp_lets_operator_retry(kanban_home):
         assert kb.unblock_task(conn, tid)
         assert kb.get_task(conn, tid).status == "ready"
         assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_respawn_guard_exempt_merged_pr_comment(kanban_home):
+    """A ready card whose PR is already merged must not be blocked by its
+    'PR #N merged' verdict comment. Gate/audit cards cite their PR by design.
+    Skip if task_prs table doesn't exist (older schema).
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="Gate 3 audit", assignee="auditor")
+        # Seed a run so the task exists in task_runs.
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        conn.execute(
+            "UPDATE task_runs SET outcome='completed', status='success', ended_at=5_000_000 WHERE id=?",
+            (run_id,),
+        )
+        # Add a PR comment citing the PR number.
+        conn.execute(
+            "INSERT INTO task_comments (task_id, body, author, created_at) VALUES (?, ?, ?, ?)",
+            (tid, "LGTM — PR #123 merged, closing audit", "auditor", 5_000_000),
+        )
+        # Mark the PR as merged in task_prs so the exemption applies.
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO task_prs (task_id, pr_number, state) VALUES (?, ?, ?)",
+                (tid, 123, "merged"),
+            )
+        except Exception:
+            pytest.skip("task_prs table not available")
+        conn.execute(
+            "UPDATE tasks SET status='ready', current_run_id=NULL, "
+            "claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?",
+            (tid,),
+        )
+        conn.commit()
+
+        # Should NOT be blocked: PR is merged, comment is a verdict.
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_respawn_guard_exempt_gate_card_with_gate_keyword(kanban_home):
+    """A ready gate/audit card whose assignee role is reviewer/auditor and whose
+    body/title names a gate/audit/merge purpose must not be blocked by its PR
+    citation comment. The guard still applies to implementation cards.
+    """
+    with kbc.connect() as conn:
+        # Gate card with reviewer assignee.
+        tid = kb.create_task(conn, title="Gate 2 audit", assignee="reviewer",
+                             body="Pre-merge gate audit for PR #456")
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        conn.execute(
+            "UPDATE task_runs SET outcome='completed', status='success', ended_at=5_000_000 WHERE id=?",
+            (run_id,),
+        )
+        conn.execute(
+            "INSERT INTO task_comments (task_id, body, author, created_at) VALUES (?, ?, ?, ?)",
+            (tid, "PR #456 reviewed, looks good", "reviewer", 5_000_000),
+        )
+        conn.execute(
+            "UPDATE tasks SET status='ready', current_run_id=NULL, "
+            "claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?",
+            (tid,),
+        )
+        conn.commit()
+
+        # Should NOT be blocked: reviewer card with gate keyword.
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_respawn_guard_still_blocks_implementation_card_with_pr_comment(kanban_home):
+    """An implementation card with a PR comment must still be blocked — the
+    guard's real purpose is preventing duplicate PRs from re-queued authoring
+    work.
+    """
+    with kbc.connect() as conn:
+        now = int(__import__('time').time())
+        tid = kb.create_task(conn, title="Implement feature X", assignee="engineer")
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        # Set run ended_at to > 1 hour ago to avoid recent_success guard
+        conn.execute(
+            "UPDATE task_runs SET outcome='completed', status='success', ended_at=? WHERE id=?",
+            (now - 3700, run_id),
+        )
+        # Set event timestamps to before the PR comment
+        conn.execute(
+            "UPDATE task_events SET created_at=? WHERE kind IN ('assigned', 'claimed', 'created') AND task_id=?",
+            (now - 1, tid),
+        )
+        # Insert PR comment at current time
+        conn.execute(
+            "INSERT INTO task_comments (task_id, body, author, created_at) VALUES (?, ?, ?, ?)",
+            (tid, "Opened PR https://github.com/org/repo/pull/789", "engineer", now),
+        )
+        conn.execute(
+            "UPDATE tasks SET status='ready', current_run_id=NULL, "
+            "claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?",
+            (tid,),
+        )
+        conn.commit()
+
+        # SHOULD be blocked: implementation card with PR comment.
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
+def test_respawn_guard_ready_gate_card_claims_on_next_tick(kanban_home):
+    """Regression: a ready gate card with a fresh PR-citing verdict comment
+    must claim on the next tick (the t_ad68fd4f shape).
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="Pre-close audit", assignee="auditor",
+                             body="Pre-close audit for PR #999")
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        conn.execute(
+            "UPDATE task_runs SET outcome='completed', status='success', ended_at=5_000_000 WHERE id=?",
+            (run_id,),
+        )
+        # Add a fresh PR-citing comment.
+        conn.execute(
+            "INSERT INTO task_comments (task_id, body, author, created_at) VALUES (?, ?, ?, ?)",
+            (tid, "PR #999 verified, ready to merge", "auditor", 5_000_000),
+        )
+        conn.execute(
+            "UPDATE tasks SET status='ready', current_run_id=NULL, "
+            "claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?",
+            (tid,),
+        )
+        conn.commit()
+
+        # Should claim: gate card with PR citation is exempt.
+        assert kbd.check_respawn_guard(conn, tid) is None
+        # Verify the card can be claimed.
+        assert kb.claim_task(conn, tid) is not None

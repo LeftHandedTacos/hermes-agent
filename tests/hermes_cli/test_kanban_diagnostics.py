@@ -221,3 +221,50 @@ def test_severity_at_or_above_uses_threshold_semantics():
     assert kd.severity_at_or_above("error", "critical") is False
     assert kd.severity_at_or_above("mystery", "warning") is False
     assert kd.severity_at_or_above("warning", None) is True
+
+
+# ---------------------------------------------------------------------------
+# _is_gate_or_audit_card
+# ---------------------------------------------------------------------------
+
+
+def test_is_gate_or_audit_card_returns_true_for_reviewer_gate_card(kanban_home):
+    """A card whose assignee role is reviewer AND body names a gate/audit/merge
+    purpose is exempt from the active_pr guard.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="Gate 2 audit", assignee="reviewer",
+                             body="Pre-merge gate audit for PR #123")
+        from hermes_cli.kanban_db_respawn_guard import _is_gate_or_audit_card
+        assert _is_gate_or_audit_card(tid, conn) is True
+
+
+def test_is_gate_or_audit_card_returns_true_for_auditor_gate_card(kanban_home):
+    """An auditor card with audit in the title/body is exempt."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="Pre-close audit", assignee="auditor",
+                             body="Pre-close audit for PR #456")
+        from hermes_cli.kanban_db_respawn_guard import _is_gate_or_audit_card
+        assert _is_gate_or_audit_card(tid, conn) is True
+
+
+def test_is_gate_or_audit_card_returns_false_for_implementation_card(kanban_home):
+    """An engineer card is NOT exempt even if the body mentions 'gate'.
+    The exemption is for reviewer/auditor roles only.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="Implement feature", assignee="engineer",
+                             body="This is the gate implementation")
+        from hermes_cli.kanban_db_respawn_guard import _is_gate_or_audit_card
+        assert _is_gate_or_audit_card(tid, conn) is False
+
+
+def test_is_gate_or_audit_card_returns_false_for_reviewer_without_gate_keyword(kanban_home):
+    """A reviewer card without gate/audit/merge keywords in body/title is not
+    exempt — the exemption requires BOTH the role AND the purpose.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="Review PR", assignee="reviewer",
+                             body="General code review")
+        from hermes_cli.kanban_db_respawn_guard import _is_gate_or_audit_card
+        assert _is_gate_or_audit_card(tid, conn) is False
