@@ -263,11 +263,19 @@ def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
 
 
 def _is_gate_or_audit_card(task_id: str, conn) -> bool:
-    """Return True when the card's assignee role is reviewer/auditor and the
-    body/title names a gate/audit/merge purpose. These cards cite PRs by design
-    (verdict comments); the comments are the contract, not a duplicate-PR risk.
+    """Return True when the card is a gate/audit/merge-purpose card whose PR
+    citations are the contract, not a duplicate-PR risk.
+
+    Two classes of exempt cards:
+      (a) assignee role is reviewer/auditor AND body/title names a gate/audit
+          purpose (verdict comments; the original exemption).
+      (b) ANY assignee role AND body/title names a MERGE purpose — merge cards
+          cite their PR by design (their job is to merge the already-approved
+          PR, not to open a new one).
+
     Note: 'review' is NOT in the keyword list — a general code review card is
-    an implementation task, not a gate/audit contract card."""
+    an implementation task, not a gate/audit contract card.
+    """
     try:
         row = conn.execute(
             "SELECT assignee, body FROM tasks WHERE id = ?", (task_id,),
@@ -283,7 +291,17 @@ def _is_gate_or_audit_card(task_id: str, conn) -> bool:
     # Gate keywords that indicate a gate/audit/merge purpose, NOT general review.
     gate_keywords = ["gate", "audit", "merge", "pre-close", "verification"]
     is_gate_purpose = any(kw in body_text.lower() for kw in gate_keywords)
-    return (is_reviewer or is_auditor) and is_gate_purpose
+    # (a) Original: reviewer/auditor role with gate/audit purpose.
+    if (is_reviewer or is_auditor) and is_gate_purpose:
+        return True
+    # (b) Merge-purpose cards: ANY role, but body/title must name a merge purpose.
+    #     These cards cite their PR by design (their job is to merge the already-
+    #     approved PR, not to open a new one).
+    merge_keywords = ["merge", "pre-close"]
+    is_merge_purpose = any(kw in body_text.lower() for kw in merge_keywords)
+    if is_merge_purpose:
+        return True
+    return False
 
 
 from hermes_cli import kanban_db as _kb

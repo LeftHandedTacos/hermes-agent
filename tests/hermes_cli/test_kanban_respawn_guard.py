@@ -244,3 +244,67 @@ def test_respawn_guard_ready_gate_card_claims_on_next_tick(kanban_home):
         assert kbd.check_respawn_guard(conn, tid) is None
         # Verify the card can be claimed.
         assert kb.claim_task(conn, tid) is not None
+
+
+def test_respawn_guard_exempt_merge_card_assigned_to_engineer(kanban_home):
+    """A merge-purpose card assigned to any role (e.g., engineer) must not be
+    blocked by its PR citation comment. Merge cards cite their PR by design —
+    their job is to merge the already-approved PR, not to open a new one.
+
+    Regression: the t_787a391d shape (merge card, PR-citing, ready, engineer)
+    was guard-pinned every tick even with the gate/audit exemption live.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="Merge PR #122 into integration",
+                             assignee="engineer",
+                             body="Merge approved changes from PR #122 into integration branch")
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        conn.execute(
+            "UPDATE task_runs SET outcome='completed', status='success', ended_at=5_000_000 WHERE id=?",
+            (run_id,),
+        )
+        # Add a PR citation comment (merge cards cite their PR by design).
+        conn.execute(
+            "INSERT INTO task_comments (task_id, body, author, created_at) VALUES (?, ?, ?, ?)",
+            (tid, "Merging PR #122 (https://github.com/org/repo/pull/122)", "engineer", 5_000_000),
+        )
+        conn.execute(
+            "UPDATE tasks SET status='ready', current_run_id=NULL, "
+            "claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?",
+            (tid,),
+        )
+        conn.commit()
+
+        # Should NOT be blocked: merge-purpose card, regardless of assignee.
+        assert kbd.check_respawn_guard(conn, tid) is None
+        # Verify the card can be claimed.
+        assert kb.claim_task(conn, tid) is not None
+
+
+def test_respawn_guard_exempt_merge_card_in_body_not_title(kanban_home):
+    """A merge-purpose card where 'merge' appears in the body (not title) must
+    also be exempt — the keyword check covers both title and body.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="Finish merge", assignee="engineer",
+                             body="Merge the approved PR #456 into integration after gates clear")
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        conn.execute(
+            "UPDATE task_runs SET outcome='completed', status='success', ended_at=5_000_000 WHERE id=?",
+            (run_id,),
+        )
+        conn.execute(
+            "INSERT INTO task_comments (task_id, body, author, created_at) VALUES (?, ?, ?, ?)",
+            (tid, "PR #456 (https://github.com/org/repo/pull/456) approved", "engineer", 5_000_000),
+        )
+        conn.execute(
+            "UPDATE tasks SET status='ready', current_run_id=NULL, "
+            "claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?",
+            (tid,),
+        )
+        conn.commit()
+
+        # Should NOT be blocked: body contains 'merge'.
+        assert kbd.check_respawn_guard(conn, tid) is None
