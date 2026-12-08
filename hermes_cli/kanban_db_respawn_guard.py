@@ -159,8 +159,8 @@ def check_respawn_guard(
     #
     #    The guard still applies to implementation cards (its real purpose:
     #    prevent duplicate PRs from re-queued authoring work).
-    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                          cols=", body", unreadable=now)]
+    pr_times = list(_rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+                                 cols=", body", unreadable=now))
     pr_comments = [(t, _kb._lossy_text(c[1]) or "") for t, c in pr_times]
     cited_prs = []
     for _, body in pr_comments:
